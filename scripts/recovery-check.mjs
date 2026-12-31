@@ -46,13 +46,13 @@ try {
     try { status = JSON.parse(local('status', '-o', 'json')); } catch { throw Error('Missing local CLI status'); }
     const db = URL.parse(status.DB_URL);
     if (status.API_URL !== 'http://127.0.0.1:58671' || db?.hostname !== '127.0.0.1' ||
-        db.port !== '58672' || db.pathname !== '/postgres' || db.search || !status.SERVICE_ROLE_KEY) {
+        db.port !== '58672' || db.pathname !== '/postgres' || db.search || !status.ANON_KEY || !status.SERVICE_ROLE_KEY) {
         throw Error('Unexpected local stack');
     }
     const result = spawnSync(resolve('../or3-chat/node_modules/.bin/vitest'),
         ['run', '--maxWorkers=1', 'test/recovery.test.ts'], {
             stdio: 'inherit', env: { ...env, OR3_RECOVERY_FIXTURE: cwd, OR3_POSTGRES_DATABASE_URL: db.href,
-                OR3_SUPABASE_URL: status.API_URL, OR3_SUPABASE_SERVICE_ROLE_KEY: status.SERVICE_ROLE_KEY,
+                OR3_SUPABASE_URL: status.API_URL, OR3_SUPABASE_ANON_KEY: status.ANON_KEY, OR3_SUPABASE_SERVICE_ROLE_KEY: status.SERVICE_ROLE_KEY,
                 OR3_SUPABASE_BUCKET: 'or3-recovery-source' },
         });
     if (result.status !== 0) throw Error('Local recovery check failed');

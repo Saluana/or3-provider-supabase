@@ -19,11 +19,17 @@ export async function expireRecoveryState(db: Database) {
                 ORDER BY expires_at, id LIMIT 256 FOR UPDATE SKIP LOCKED
             ) DELETE FROM or3.upload_intents i USING expired e WHERE i.id = e.id
               AND i.storage_id IS NULL AND i.expires_at <= floor(extract(epoch FROM now()))`;
+        await tx`
+            WITH expired AS MATERIALIZED (
+                SELECT digest FROM or3.rate_limits
+                WHERE expires <= floor(extract(epoch FROM now()) * 1000)
+                ORDER BY expires LIMIT 4096 FOR UPDATE SKIP LOCKED
+            ) DELETE FROM or3.rate_limits r USING expired e WHERE r.digest = e.digest`;
         return { snapshots: snapshots.count, intents: intents.count };
     });
 }
 
-/** Start only for enabled PostgreSQL sync. Keep startup lazy and drain before pool close. */
+/** Start only for enabled sync or PostgreSQL rate limits. Keep startup lazy and drain before pool close. */
 export function startRecoveryMaintenance(db: Database) {
     if (process.env.OR3_CLOUD_UPDATE_VALIDATION === 'true') return async () => {};
     let running: Promise<void> | undefined;

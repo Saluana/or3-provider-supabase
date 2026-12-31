@@ -3,26 +3,30 @@ import type { SyncGatewayAdapter } from '~~/server/sync/gateway/types';
 import { historyChanged } from '~~/server/utils/sync/history-incarnation';
 import { isLosslessSyncIdentifier } from '~~/shared/sync/schemas';
 import type { Database } from './database';
+import { syncMaintenance } from './sync-maintenance';
 import { jobsHistory } from './jobs-history';
 import { storageSync } from './file-sync';
-import { pull, snapshot } from './sync-read';
+import { pull, snapshot, retainReaderDefect } from './sync-read';
 import { withWorkspace } from './sync-workspace';
-import { workspaceWatcher } from './sync-watch';
+import { notifyWorkspace, workspaceWatcher } from './sync-watch';
 import { pushWithWebhooks } from './webhook-sync';
 
 export { syncSchema } from './sync-schema';
 
-export function createSync(db: Database): SyncGatewayAdapter {
+export function createSync(db: Database, url?: string): SyncGatewayAdapter {
     return {
         id: 'postgresql',
         ...storageSync(db),
         ...jobsHistory(db),
+        ...syncMaintenance(db),
         capabilities: {
             backgroundGenerationHistory: 'v1',
             canonicalChatHistory: 'v1',
             projectOwnership: 'v1',
             historyIncarnation: 'v1',
             snapshotBootstrap: 'snapshot-v1',
+            historyRetention: 'snapshot-v1',
+            unavailableRecords: 'v1',
             workspaceItems: 'v1',
             explorer: 'v1',
             atomicUploadQuota: 'retained-v1',
@@ -31,8 +35,13 @@ export function createSync(db: Database): SyncGatewayAdapter {
         getHistoryIncarnation(event, scope) {
             return withWorkspace(db, event, scope.workspaceId, 'read', async (_, ctx) => ctx.history);
         },
-        push(event, batch) {
-            return pushWithWebhooks(db, event, batch);
+        async push(event, batch) {
+            const result = await pushWithWebhooks(db, event, batch);
+            if (result.results.some(r => r.success && !r.replayed)) void notifyWorkspace(db, batch.scope.workspaceId);
+            return result;
+        },
+        retainUnavailableRecord(event, input) {
+            return withWorkspace(db, event, input.scope.workspaceId, 'read', (tx, ctx) => retainReaderDefect(tx, ctx, input));
         },
         pull(event, input) {
             return withWorkspace(db, event, input.scope.workspaceId, 'read', (tx, ctx) => pull(tx, ctx, input));
@@ -60,6 +69,6 @@ export function createSync(db: Database): SyncGatewayAdapter {
                 if (!updated.count) throw createError({ statusCode: 409, statusMessage: 'Device cursor cannot regress' });
             });
         },
-        watchVersion: workspaceWatcher(db),
+        watchVersion: workspaceWatcher(db, url),
     };
 }

@@ -1,3 +1,9 @@
+import { registerInboxStore, supportsAsyncInboxStore } from '~~/server/mcp/store';
+import { registerPluginConnectionStore } from '~~/server/utils/plugins/connections/store/registry';
+import { registerRateLimitProvider } from '~~/server/utils/rate-limit/registry';
+import { pluginConnections, rateLimits } from './database-stores';
+import { createInbox } from './database-inbox';
+import { registerDiagnostics } from './diagnostics';
 import { useRuntimeConfig } from '#imports';
 import { defineNitroPlugin } from 'nitropack/runtime/plugin';
 import { registerAdminStoreProvider } from '~~/server/admin/stores/registry';
@@ -10,23 +16,30 @@ import { registerConnect } from './connect';
 import { registerWebhooks } from './webhooks';
 import { registerJobs } from './jobs';
 import { startRecoveryMaintenance } from './recovery-maintenance';
+import { closeWatcher } from './sync-watch';
 import { createSync } from './sync';
 import { createWorkspaceStore } from './workspace';
 
 export default defineNitroPlugin(app => {
-    const { auth, sync, connect, webhooks, backgroundJobs } = useRuntimeConfig();
+    const { auth, sync, connect, webhooks, backgroundJobs, limits } = useRuntimeConfig();
     if (import.meta.prerender || !auth.enabled || sync.provider !== 'postgresql') return;
-    const db = createDatabase(databaseUrl());
-    const stop = sync.enabled ? startRecoveryMaintenance(db) : undefined;
+    const url = databaseUrl();
+    const db = createDatabase(url);
+    registerDiagnostics(db);
+    const stop = sync.enabled || limits?.storageProvider === 'postgresql' ? startRecoveryMaintenance(db) : undefined;
     app.hooks.hook('close', async () => {
         await stop?.();
+        await closeWatcher(db);
         await db.close();
     });
     const id = 'postgresql';
+    registerPluginConnectionStore({ id, create: () => pluginConnections(db) });
+    registerRateLimitProvider(id, rateLimits(db));
+    if (supportsAsyncInboxStore) registerInboxStore({ id, create: () => createInbox(db) });
     registerAuthWorkspaceStore({ id, create: () => createWorkspaceStore(db) });
     registerAdminStoreProvider(createAdminStores(db));
     if (connect?.enabled && connect.provider === id) registerConnect(db);
     if (webhooks?.enabled) registerWebhooks(db);
     if (sync.enabled && backgroundJobs?.enabled && backgroundJobs.storageProvider === id) registerJobs(db);
-    if (sync.enabled) registerSyncGatewayAdapter({ id, create: () => createSync(db) });
+    if (sync.enabled) registerSyncGatewayAdapter({ id, create: () => createSync(db, url) });
 });

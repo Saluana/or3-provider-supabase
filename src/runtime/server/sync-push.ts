@@ -12,10 +12,12 @@ import { incomingRevisionWins } from '~~/shared/sync/revision';
 import { isLosslessSyncIdentifier, MAX_SYNC_RESPONSE_BYTES } from '~~/shared/sync/schemas';
 import type { PendingOp, PushBatch, PushResult, PushWinner, SnapshotRevision, SyncChange } from '~~/shared/sync/types';
 import { checkFileWrite } from './file-sync';
+import { inconsistent, MAX_CHANGE_BYTES, retain, type Source } from './sync-evidence';
 import { checkedVersion, type WorkspaceContext } from './sync-workspace';
 
 type Result = PushResult['results'][number];
-interface RecordState {
+interface RecordState extends Omit<Source, 'body'> {
+    damaged: boolean;
     pk: string;
     revision: SnapshotRevision;
     payload: Record<string, unknown> | null;
@@ -49,7 +51,7 @@ function validateCapabilities(batch: PushBatch, op: SyncWriteInput, stored: unkn
 }
 
 async function applyOperation(
-    tx: TransactionSql, context: WorkspaceContext, batch: PushBatch, raw: PendingOp,
+    tx: TransactionSql, context: WorkspaceContext, batch: PushBatch, raw: PendingOp, reviewedVersion?: string,
 ): Promise<Result> {
     const { workspaceId } = batch.scope;
     const { userId } = context;
@@ -70,8 +72,12 @@ async function applyOperation(
     // UTF-8 key. Index the digest but always verify the full key too.
     const digest = createHash('sha256').update(pk).digest();
     const [current] = await tx<RecordState[]>`
-        SELECT pk, revision, payload, deleted, updated_at, owner_id FROM or3.records
-        WHERE workspace_id = ${workspaceId} AND table_name = ${tableName} AND key_digest = ${digest}`;
+        SELECT r.pk, r.revision, r.payload, r.deleted, r.updated_at, r.owner_id, c.version, c.op_id,
+            c.body_bytes, c.table_name, c.operation, c.body_digest,
+            (c.body IS NULL OR c.body_bytes > ${MAX_CHANGE_BYTES} OR
+                (c.body_digest IS NOT NULL AND c.body_digest <> sha256(convert_to(c.body, 'UTF8')))) AS damaged
+        FROM or3.records r JOIN or3.changes c ON c.workspace_id = r.workspace_id AND c.version = r.version
+        WHERE r.workspace_id = ${workspaceId} AND r.table_name = ${tableName} AND r.key_digest = ${digest}`;
     if (current && current.pk !== pk) throw createError({ statusCode: 409, statusMessage: 'Record identity conflict' });
     const owner = tableName === 'notifications' ? userId : null;
     if (owner && ((payload?.user_id !== undefined && payload.user_id !== userId)
@@ -85,6 +91,20 @@ async function applyOperation(
             : owner ? { ...payload, user_id: owner } : payload,
     });
     const intent = fingerprint(op);
+    if (current?.damaged && current.version !== reviewedVersion) {
+        if (current.body_bytes === null || !current.body_digest || current.op_id !== current.revision.opId ||
+            current.table_name !== tableName || current.operation !== (current.deleted ? 'delete' : 'put')) inconsistent();
+        if (batch.storedRecordCapability !== 'stored-record-v1') {
+            throw createError({ statusCode: 426, statusMessage: 'Update OR3 Chat to recover unavailable records',
+                data: { code: 'OR3_SYNC_UPDATE_REQUIRED', requiredCapability: 'stored-record-v1' } });
+        }
+        const reason = current.body_bytes > MAX_CHANGE_BYTES ? 'oversized_record' : 'body_digest_mismatch';
+        const evidenceRef = await retain(tx, workspaceId, context.history, current, reason);
+        await tx`INSERT INTO or3.push_holds (evidence_id, user_id, op_id, intent, operation)
+            VALUES (${evidenceRef}, ${userId}, ${opId}, ${intent}, ${JSON.stringify(op)}::text::json)
+            ON CONFLICT DO NOTHING`;
+        return { opId, success: false, errorCode: 'STORED_RECORD_UNAVAILABLE', error: reason, evidenceRef };
+    }
     const [receipt] = await tx<{ version: string; fingerprint: string }[]>`
         SELECT version, fingerprint FROM or3.changes WHERE workspace_id = ${workspaceId} AND op_id = ${opId}`;
     if (receipt) {
@@ -105,8 +125,12 @@ async function applyOperation(
     const now = Math.floor(Date.now() / 1000);
     // The log retains the exact JSON encoding and every admitted operation,
     // including losing revisions. Only winners replace the materialized state.
-    await tx`INSERT INTO or3.changes (workspace_id, version, op_id, fingerprint, body, owner_id, created_at)
-        VALUES (${workspaceId}, ${serverVersion}, ${opId}, ${intent}, ${JSON.stringify(change)}, ${owner}, ${now})`;
+    const body = JSON.stringify(change);
+    const bodyDigest = createHash('sha256').update(body).digest();
+    await tx`INSERT INTO or3.changes (workspace_id, version, op_id, fingerprint, body, owner_id, created_at,
+            table_name, pk, operation, body_digest)
+        VALUES (${workspaceId}, ${serverVersion}, ${opId}, ${intent}, ${body}, ${owner}, ${now},
+            ${tableName}, ${pk}, ${operation}, ${bodyDigest})`;
     context.head = serverVersion;
     if (!applied && current) {
         return { opId, success: true, serverVersion, applied: false, winner: winner(current) };
@@ -126,7 +150,7 @@ async function applyOperation(
 }
 
 export async function push(
-    tx: TransactionSql, context: WorkspaceContext, batch: PushBatch,
+    tx: TransactionSql, context: WorkspaceContext, batch: PushBatch, reviewedVersion?: string,
 ): Promise<PushResult> {
     if (batch.historyIncarnation !== context.history) historyChanged(context.history);
     const ids = new Set(batch.ops.map(op => op.stamp.opId));
@@ -137,7 +161,7 @@ export async function push(
     for (const op of batch.ops) {
         let result: Result;
         try {
-            result = await applyOperation(tx, context, batch, op);
+            result = await applyOperation(tx, context, batch, op, reviewedVersion);
         } catch (error) {
             if (!(error instanceof SyncWriteError)) throw error;
             result = { opId: op.stamp.opId, success: false, errorCode: error.code, error: error.message };

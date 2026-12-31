@@ -4,7 +4,7 @@ import { requireCan } from '~~/server/auth/can';
 import { resolveSessionContext } from '~~/server/auth/session';
 import { transaction, type Database } from './database';
 
-type Access = 'read' | 'write' | 'backup' | 'cursor';
+type Access = 'read' | 'write' | 'backup' | 'cursor' | 'maintenance';
 export interface WorkspaceContext {
     userId: string;
     head: number;
@@ -34,14 +34,14 @@ export async function withWorkspace<T>(
         throw createError({ statusCode: 401, statusMessage: 'Unauthorized' });
     }
     const permission = access === 'write' ? 'workspace.write'
-        : access === 'backup' ? 'workspace.settings.manage' : 'workspace.read';
+        : access === 'backup' || access === 'maintenance' ? 'workspace.settings.manage' : 'workspace.read';
     const resource = { kind: 'workspace', id: workspaceId };
     requireCan(session, permission, resource);
     return transaction(db, async tx => {
         const [state] = await tx<{ head: string; history: string }[]>`
             SELECT head, history FROM or3.workspaces
             WHERE id = ${workspaceId} AND deleted_at IS NULL
-            ${access === 'write' ? tx`FOR UPDATE` : tx`FOR SHARE`}`;
+            ${access === 'write' || access === 'maintenance' ? tx`FOR UPDATE` : tx`FOR SHARE`}`;
         const [member] = await tx<{ role: 'owner' | 'editor' | 'viewer' }[]>`
             SELECT role FROM or3.members
             WHERE workspace_id = ${workspaceId} AND user_id = ${userId} FOR SHARE`;

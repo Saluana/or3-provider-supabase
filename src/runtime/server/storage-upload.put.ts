@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { discard, verifiedBody } from './storage-stream';
 import { Readable } from 'node:stream';
 import type { ReadableStream } from 'node:stream/web';
 import { createError, eventHandler, getHeader, type H3Event } from 'h3';
@@ -15,23 +15,11 @@ async function readUpload(event: H3Event, size: number, hash: string, expiresAt:
         : event.node.req;
     const deadline = setTimeout(() => stream.destroy(), Math.max(0, expiresAt - Date.now()));
     deadline.unref();
-    const digest = createHash('sha256');
-    const chunks: Buffer[] = [];
-    let count = 0;
     try {
-        for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
-            count += chunk.length;
-            if (count > size) throw createError({ statusCode: 413, statusMessage: 'Upload too large' });
-            digest.update(chunk);
-            chunks.push(chunk);
-        }
+        return await verifiedBody(stream.iterator({ destroyOnReturn: false }), size, hash, true);
     } finally {
         clearTimeout(deadline);
     }
-    if (count !== size || 'sha256:' + digest.digest('hex') !== hash) {
-        throw createError({ statusCode: 400, statusMessage: 'Upload integrity mismatch' });
-    }
-    return Buffer.concat(chunks, count);
 }
 
 export default eventHandler(async event => {
@@ -41,13 +29,17 @@ export default eventHandler(async event => {
     if (mimeType !== grant.mimeType) throw createError({ statusCode: 415, statusMessage: 'Upload type mismatch' });
     return withTransferSlot(async () => {
         const bytes = await readUpload(event, sizeBytes, grant.hash, grant.expiresAt);
-        await verifyPrivateBucket();
-        await recheck();
-        if (Date.now() >= grant.expiresAt) throw createError({ statusCode: 408, statusMessage: 'Upload expired' });
-        // Charge verified bytes before durable storage. A failed PUT can be
-        // retried safely, including after an ambiguous response from Storage.
-        await consume(event, grant, mimeType, sizeBytes, grant.intentId);
-        await putOriginal(grant, bytes);
-        return { ok: true, storage_id: grant.storageId };
+        try {
+            await verifyPrivateBucket();
+            await recheck();
+            if (Date.now() >= grant.expiresAt) throw createError({ statusCode: 408, statusMessage: 'Upload expired' });
+            // Charge verified bytes before durable storage. A failed PUT can be
+            // retried safely, including after an ambiguous response from Storage.
+            await consume(event, grant, mimeType, sizeBytes, grant.intentId);
+            await putOriginal(grant, bytes, sizeBytes);
+            return { ok: true, storage_id: grant.storageId };
+        } finally {
+            discard(bytes);
+        }
     });
 });

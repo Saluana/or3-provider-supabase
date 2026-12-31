@@ -7,6 +7,9 @@ import { encryptBackgroundCredential } from '~~/server/utils/background-jobs/cry
 import { reconcileBackgroundJobHistory } from '~~/server/utils/background-jobs/history';
 import { DEFAULT_CONFIG, getChatJobExecution, type CreateJobParams } from '~~/server/utils/background-jobs/types';
 import type { ChatGenerationAdmissionEnvelope } from '~~/shared/chat/background-history';
+import { backgroundClientToolDigest } from '~~/shared/chat/background-client-tool-claim';
+import { backgroundJobClientToolIdentity } from '~~/server/utils/background-jobs/client-tool-identity';
+import { toolCallFingerprint } from '~~/shared/chat/tool-ledger';
 import { canonicalToolResult } from '~~/shared/chat/canonical-tool-transcript';
 import { prepareToolResultStorage } from '~~/shared/chat/tool-result-artifact';
 import { encodeCanonicalChatSeek } from '~~/shared/chat/history-reader';
@@ -222,6 +225,43 @@ export async function verifyJobs(db: Database) {
         content: 'buffered', reasoning: '' }, 'live'), true);
     assert.equal(await reconcile(running), 'committed');
     assert.equal(await jobs.getShutdownBlockerCount!(), 0);
+
+    // A browser handoff survives worker replacement, binds approval to the
+    // exact arguments and keeps media identity immutable through resumption.
+    const browser = turn(userId, workspaceId).params;
+    const media = { bindings: [], defaults: {}, ...identity, storage: 'supabase',
+        credential: null, incarnation: bound.historyIncarnation };
+    await assert.rejects(jobs.createJob({ ...browser, execution: { ...browser.execution,
+        media: { ...media, incarnation: randomUUID() } } }), { statusCode: 409 });
+    const parkedId = await jobs.createJob({ ...browser, execution: { ...browser.execution, media } });
+    assert.equal(await reconcile(parkedId), 'ready');
+    const worker = await claim(parkedId, 'browser-worker');
+    assert.ok(worker);
+    const originalExecution = getChatJobExecution(worker)!;
+    const call = { callId: 'browser', name: 'fixture_tool', arguments: '{}',
+        argumentFingerprint: toolCallFingerprint('fixture_tool', '{}'),
+        definition: { type: 'function' as const, function: { name: 'fixture_tool', description: 'test',
+            parameters: { type: 'object' as const, properties: {} } } } };
+    const parked = { ...originalExecution, clientToolCall: call, pendingToolCalls: [{
+        id: call.callId, type: 'function' as const, function: { name: call.name, arguments: call.arguments } }] };
+    assert.equal(await jobs.updateJobExecution(parkedId, { ...parked, media: undefined }, 'browser-worker'), false);
+    assert.equal(await jobs.updateJobExecution(parkedId, parked, 'browser-worker'), true);
+    assert.equal(await claim(parkedId, 'other-worker'), null);
+    assert.equal(await jobs.updateJobExecution(parkedId, originalExecution, 'browser-worker'), false);
+    const awaiting = await peer.getJob(parkedId, userId);
+    const digest = backgroundClientToolDigest(backgroundJobClientToolIdentity(awaiting!)!);
+    const claimBrowser = (token: string) => peer.claimClientToolCall!(parkedId, userId, call.callId, token, Date.now() + 60_000);
+    assert.equal(await claimBrowser('or3ct1.' + '0'.repeat(64) + '.' + randomUUID()), null);
+    const tabs = await Promise.all([1, 2].map(() => claimBrowser('or3ct1.' + digest + '.' + randomUUID())));
+    assert.equal(tabs.filter(Boolean).length, 1);
+    const token = getChatJobExecution(tabs.find(Boolean)!)!.clientToolCall!.claimToken!;
+    const settle = () => jobs.settleClientToolCall!(parkedId, userId, call.callId, token,
+        { ...originalExecution, checkpointedToolCallIds: [call.callId] }, []);
+    assert.deepEqual((await Promise.all([settle(), settle()])).sort(), [false, true]);
+    const resumed = await claim(parkedId, 'after-browser');
+    assert.deepEqual(getChatJobExecution(resumed!)?.media, media);
+    await jobs.completeJob(parkedId, 'finished', 'after-browser');
+    assert.equal(await reconcile(parkedId), 'committed');
 
     // Distinct owners isolate the workspace and global caps from the per-user cap.
     await sql`INSERT INTO or3.members (workspace_id, user_id, role) VALUES (${workspaceId}, ${other.userId}, 'editor')`;

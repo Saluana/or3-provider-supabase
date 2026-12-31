@@ -9,18 +9,22 @@ import { Transform } from 'node:stream';
 import postgres from 'postgres';
 import { localProviderEndpoint } from '../../or3-chat/shared/cloud/local-provider-config.ts';
 import { migrationDigests } from '../src/runtime/server/migration-digests.ts';
-import { digest, exclusive, originals, privateStorage, readFileBounded, RecoveryError, verifyIdentities } from './recovery-storage.mjs';
+import { digest, exclusive, originals, templates, privateStorage, readFileBounded, RecoveryError, verifyIdentities } from './recovery-storage.mjs';
 
 // Review foreign keys, generated fields and rollback safety before accepting
 // another migration. Nothing in the backup can select the tables we touch.
 const migration = digest(JSON.stringify(migrationDigests));
-const tables = ['users', 'workspaces', 'members', 'team_invites', 'signup_invites',
+const previousMigration = digest(JSON.stringify(migrationDigests.slice(0, 2)));
+const thirdMigration = digest(JSON.stringify(migrationDigests.slice(0, 3)));
+const previousTables = ['users', 'workspaces', 'members', 'team_invites', 'signup_invites',
     'workspace_settings', 'admin_grants', 'changes', 'records', 'upload_intents',
     'job_cancellations', 'chat_generations'];
-// These can contain external handles, recoverable execution credentials or
-// queued side effects. Rolling them back could reactivate revoked access.
-const unsupported = ['jobs', 'connect_authorizations', 'connect_environments', 'webhooks', 'webhook_deliveries'];
-const ephemeral = ['device_cursors', 'snapshots', 'snapshot_items'];
+const thirdTables = [...previousTables, 'jobs', 'webhooks', 'webhook_deliveries', 'sync_evidence'];
+const tables = [...thirdTables, 'push_holds'];
+// Devices, delegations and plugin grants must be re-authorized on the restored host.
+// Never clone a tunnel, pending side effect, active worker or revocable credential.
+const ephemeral = ['device_cursors', 'snapshots', 'snapshot_items', 'connect_authorizations',
+    'connect_environments', 'plugin_connections', 'rate_limits', 'mcp_grants', 'mcp_turns', 'mcp_issuer'];
 const format = 'or3-postgresql-v1';
 
 async function guard(tx, restore) {
@@ -28,13 +32,13 @@ async function guard(tx, restore) {
     await tx`SET LOCAL row_security = off`;
     await tx`SET LOCAL lock_timeout = '5s'`;
     await tx`SELECT pg_advisory_xact_lock(hashtext('or3:postgresql:migrations'))`;
-    const expected = [...tables, ...ephemeral, ...unsupported, 'migrations'].sort();
+    const expected = [...tables, ...ephemeral, 'migrations'].sort();
     for (const table of expected) {
         const name = tx('or3.' + table);
         if (restore) await tx`LOCK TABLE ${name} IN ACCESS EXCLUSIVE MODE NOWAIT`;
         else await tx`LOCK TABLE ${name} IN ACCESS SHARE MODE`;
-        if ((restore || unsupported.includes(table)) && table !== 'migrations' && (await tx`SELECT 1 FROM ${name} LIMIT 1`).length) {
-            throw new RecoveryError(restore ? 'Target must be empty' : 'Unsupported populated store');
+        if (restore && table !== 'migrations' && (await tx`SELECT 1 FROM ${name} LIMIT 1`).length) {
+            throw new RecoveryError('Target must be empty');
         }
     }
     const actual = await tx`SELECT tablename, rowsecurity, tableowner = current_user AS owned
@@ -42,7 +46,7 @@ async function guard(tx, restore) {
     const applied = await tx`SELECT version, digest FROM or3.migrations ORDER BY version`;
     const exposed = await tx`SELECT 1 FROM pg_roles WHERE rolname IN ('anon','authenticated')
         AND has_schema_privilege(oid, 'or3', 'USAGE') LIMIT 1`;
-    if (migrationDigests.length !== 2 || applied.length !== migrationDigests.length ||
+    if (migrationDigests.length !== 4 || applied.length !== migrationDigests.length ||
         applied.some((r, i) => r.version !== i + 1 || r.digest !== migrationDigests[i]) ||
         actual.length !== expected.length || actual.some(r => !expected.includes(r.tablename) || !r.owned || !r.rowsecurity) ||
         exposed.length) throw new RecoveryError('Unsupported OR3 schema');
@@ -64,6 +68,14 @@ async function validate(tx) {
         ) LIMIT 1`;
     const unsafe = await tx`SELECT 1 FROM or3.chat_generations
         WHERE outcome IS NULL OR terminal_fingerprint IS NULL
+        UNION ALL SELECT 1 FROM or3.jobs WHERE status = 'streaming' OR lease_until IS NOT NULL
+            OR phase NOT IN ('committed','superseded')
+            OR job->>'status' IS DISTINCT FROM status OR job->>'historyPhase' IS DISTINCT FROM phase
+        UNION ALL SELECT 1 FROM or3.webhook_deliveries WHERE status IN ('pending','in_flight')
+            OR next_retry_at IS NOT NULL OR claimed_by IS NOT NULL
+        UNION ALL SELECT 1 FROM or3.connect_environments WHERE status <> 'revoked'
+        UNION ALL SELECT 1 FROM or3.connect_authorizations WHERE status NOT IN ('denied','expired','consumed')
+        UNION ALL SELECT 1 FROM or3.mcp_turns WHERE state IN ('queued','fetched')
         UNION ALL SELECT 1 FROM or3.upload_intents WHERE published AND storage_id IS NULL
         UNION ALL SELECT 1 FROM or3.users WHERE provider NOT IN ('supabase', 'basic-auth') LIMIT 1`;
     if (gap.length || missing.length || unsafe.length) throw new RecoveryError('Incomplete or unsupported OR3 data');
@@ -86,12 +98,24 @@ async function copy(input, output) {
 async function dump(tx, directory, table) {
     const name = tx('or3.' + table);
     const [row] = await tx`SELECT count(*) AS count FROM ${name}`;
-    const stream = await tx`COPY ${name} TO STDOUT`.readable();
+    // Keep terminal results and idempotency keys. Strip the dispatch credential
+    // before it leaves PostgreSQL. json_each preserves escaped NULs and surrogates.
+    const stream = table === 'jobs'
+        ? await tx`COPY (
+            SELECT id, user_id, workspace_id, admission_key, kind, started_at, activity_at,
+                completed_at, status, phase, lease_until, retry_at, retries, revision,
+                (SELECT json_object_agg(key, CASE WHEN key = 'execution' THEN
+                    (SELECT json_object_agg(e.key, e.value) FROM json_each(value) e
+                        WHERE e.key <> 'apiKeyCiphertext')
+                    ELSE value END) FROM json_each(job))
+            FROM or3.jobs
+        ) TO STDOUT`.readable()
+        : await tx`COPY ${name} TO STDOUT`.readable();
     const output = createWriteStream(join(directory, table + '.copy'), { flags: 'wx', mode: 0o600, flush: true });
     return { count: row.count, sha256: await copy(stream, output) };
 }
 
-async function load(tx, directory, table, expected) {
+async function load(tx, directory, table, expected, previous) {
     // users.active_workspace_id and workspaces.owner_user_id form a cycle.
     const target = tx(table === 'users' ? 'pg_temp.saved_users' : 'or3.' + table);
     const file = await open(join(directory, table + '.copy'),
@@ -103,7 +127,10 @@ async function load(tx, directory, table, expected) {
         const check = createHash('sha256');
         for await (const chunk of file.createReadStream({ autoClose: false })) check.update(chunk);
         if (check.digest('hex') !== expected.sha256) throw new RecoveryError('Damaged table');
-        const stream = await tx`COPY ${target} FROM STDIN`.writable();
+        const stream = previous && table === 'changes'
+            ? await tx`COPY or3.changes (workspace_id, version, op_id, fingerprint, body, owner_id, created_at)
+                FROM STDIN`.writable()
+            : await tx`COPY ${target} FROM STDIN`.writable();
         const sha256 = await copy(file.createReadStream({ start: 0 }), stream);
         const [row] = await tx`SELECT count(*) AS count FROM ${target}`;
         if (expected.count !== row.count || expected.sha256 !== sha256) throw new RecoveryError('Damaged table');
@@ -126,8 +153,9 @@ async function backup(sql, directory, storage) {
         const data = {};
         for (const table of tables) data[table] = await dump(tx, directory, table);
         const files = await originals(tx, directory, storage, 'backup');
+        const media = storage ? await templates(directory, storage, 'backup') : null;
         await storage?.verify();
-        return JSON.stringify({ format, migration, storage: Boolean(storage), data, files });
+        return JSON.stringify({ format, migration, storage: Boolean(storage), data, files, media });
     });
     await writeFile(join(directory, 'manifest.json'), manifest, { ...exclusive, flush: true });
     return digest(manifest);
@@ -137,16 +165,23 @@ async function restore(sql, directory, storage, checksum, env, basicPreserved) {
     const bytes = await readFileBounded(join(directory, 'manifest.json'), 16_384);
     if (digest(bytes) !== checksum) throw new RecoveryError('Manifest mismatch');
     const manifest = JSON.parse(bytes.toString());
-    if (manifest.format !== format || manifest.migration !== migration || manifest.storage !== Boolean(storage)) {
+    const previous = manifest.migration === previousMigration;
+    const third = manifest.migration === thirdMigration;
+    if (manifest.format !== format || (!previous && !third && manifest.migration !== migration) || manifest.storage !== Boolean(storage)) {
         throw new RecoveryError('Incompatible backup');
     }
     await sql.begin(async tx => {
         await guard(tx, true);
         await tx`CREATE TEMP TABLE saved_users ON COMMIT DROP AS SELECT * FROM or3.users WITH NO DATA`;
-        for (const table of tables) await load(tx, directory, table, manifest.data[table]);
+        for (const table of previous ? previousTables : third ? thirdTables : tables) {
+            await load(tx, directory, table, manifest.data[table], previous);
+        }
+        // A previous registration may have been disabled after the backup.
+        await tx`UPDATE or3.webhooks SET enabled = false, health = 'unknown'`;
         await validate(tx);
         await verifyIdentities(tx, env, basicPreserved);
         async function checkFiles(operation) {
+            if (storage && (!previous && !third || manifest.media)) await templates(directory, storage, operation, manifest.media);
             const files = await originals(tx, directory, storage, operation);
             if (files.count !== manifest.files.count || files.missing !== manifest.files.missing ||
                 files.missingDigest !== manifest.files.missingDigest) throw new RecoveryError('Missing files');

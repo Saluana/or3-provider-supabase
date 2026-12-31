@@ -13,9 +13,12 @@ const env = localEnv(cwd);
 const sqlite = process.argv.includes('--sqlite');
 const basic = process.argv.includes('--basic');
 const fs = process.argv.includes('--fs');
+const direct = process.argv.includes('--direct');
+if (direct) env.OR3_SUPABASE_STORAGE_TRANSFERS = 'direct';
+if (!basic && !fs) env.OR3_SUPABASE_OAUTH_PROVIDERS = 'google,github';
 const storage = fs ? 'fs' : 'supabase';
 const auth = basic ? 'basic-auth' : 'supabase';
-const port = 58381 + Number(sqlite) + 2 * Number(basic) + 4 * Number(fs);
+const port = 58481 + Number(sqlite) + 2 * Number(basic) + 4 * Number(fs);
 console.log('Checking', auth, sqlite ? 'sqlite' : 'postgresql', storage);
 const origin = 'http://127.0.0.1:' + port;
 const key = env.OR3_SUPABASE_SERVICE_ROLE_KEY;
@@ -27,10 +30,11 @@ async function seed(path, body, method = 'POST') {
     if (!res.ok && !(path === '/storage/v1/bucket' && [400,409].includes(res.status))) {
         throw Error('Local seed returned ' + res.status);
     }
+    if (path === '/auth/v1/admin/generate_link') return (await res.json()).email_otp;
     if (path === '/auth/v1/admin/users') return (await res.json()).id;
     await res.body?.cancel();
 }
-if (!fs) await seed('/storage/v1/bucket', { id: env.OR3_SUPABASE_BUCKET, name: env.OR3_SUPABASE_BUCKET, public: false });
+if (!fs) await seed('/storage/v1/bucket', { id: env.OR3_SUPABASE_BUCKET, name: env.OR3_SUPABASE_BUCKET, public: false, file_size_limit: 52428800 });
 const email = randomUUID() + '@example.test';
 const password = randomUUID() + 'Aa1!';
 if (basic) {
@@ -69,6 +73,7 @@ if (!basic && !sqlite) {
     database.pathname = '/' + name;
     Object.assign(env, {
         OR3_POSTGRES_DATABASE_URL: database.href,
+        NUXT_LIMITS_STORAGE_PROVIDER: 'postgresql', OR3_LIMITS_STORAGE_PROVIDER: 'postgresql',
         NUXT_BACKGROUND_JOBS_ENABLED: 'true', NUXT_BACKGROUND_JOBS_STORAGE_PROVIDER: 'postgresql',
         OR3_BACKGROUND_STREAMING_ENABLED: 'true', OR3_BACKGROUND_STREAMING_PROVIDER: 'postgresql',
         OR3_BACKGROUND_ENCRYPTION_KEY: randomUUID() + randomUUID(),
@@ -86,6 +91,9 @@ server.stderr.resume(); // Never surface raw server logs containing fixture cred
 const jar = new Map();
 async function request(path, options = {}) {
     const url = new URL(path, origin);
+    if (direct && url.origin === env.OR3_SUPABASE_URL && url.pathname.startsWith('/storage/v1/object/')) {
+        return fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15000) });
+    }
     assert.ok(url.origin === origin);
     const headers = new Headers(options.headers);
     headers.set('cookie', [...jar].map(([k,v]) => k + '=' + v).join('; '));
@@ -113,6 +121,42 @@ try {
         const { verifyBrowser } = await import('../test/browser.mjs');
         await verifyBrowser(origin, email, password, auth, storage);
     }
+    if (direct) {
+        const options = await json('/api/supabase/options');
+        assert.deepEqual(options.providers, ['google', 'github']);
+        for (const provider of options.providers) {
+            const authUrl = new URL((await json('/api/supabase/oauth', { provider })).url);
+            const callback = new URL(authUrl.searchParams.get('redirect_to'));
+            assert.ok(authUrl.origin === env.OR3_SUPABASE_URL && authUrl.pathname === '/auth/v1/authorize');
+            assert.ok(authUrl.searchParams.get('provider') === provider && callback.origin === origin);
+            assert.ok(callback.pathname === '/api/supabase/callback' && callback.searchParams.has('state'));
+            assert.ok(authUrl.searchParams.get('code_challenge_method') === 's256');
+        }
+        const unconfirmed = { email: randomUUID() + '@example.test', password: randomUUID() + 'Aa1!' };
+        const confirmation = await seed('/auth/v1/admin/generate_link', { ...unconfirmed, type: 'signup' });
+        assert.ok((await json('/api/supabase/verify', { email: unconfirmed.email, code: confirmation })).authenticated);
+        assert.ok((await json('/api/auth/session')).session.authenticated);
+        await json('/api/supabase/sign-out', {});
+        const signup = { email: randomUUID() + '@example.test', password: randomUUID() + 'Aa1!' };
+        assert.ok((await json('/api/supabase/sign-up', signup)).authenticated);
+        const signed = (await json('/api/auth/session')).session;
+        assert.ok(signed?.authenticated);
+        const changed = randomUUID() + 'Bb2!';
+        await json('/api/supabase/change-password', { ...signup, newPassword: changed });
+        await json('/api/supabase/sign-out', {});
+        await json('/api/supabase/sign-in', { email: signup.email, password: changed });
+        assert.ok((await json('/api/auth/session')).session.workspace.id === signed.workspace.id);
+        await json('/api/supabase/sign-out', {});
+        // No outbound mail. Obtain an isolated recovery code from the local Auth fixture.
+        const code = await seed('/auth/v1/admin/generate_link', { type: 'recovery', email: signup.email });
+        const reset = randomUUID() + 'Cc3!';
+        await json('/api/supabase/reset-password', { email: signup.email, code, newPassword: reset });
+        assert.ok(!(await json('/api/auth/session')).session);
+        await json('/api/supabase/sign-in', { email: signup.email, password: reset });
+        assert.ok((await json('/api/auth/session')).session.workspace.id === signed.workspace.id);
+        await json('/api/supabase/sign-out', {});
+        console.log('Verified signup, confirmation, password change, recovery and both PKCE starts');
+    }
     await json('/api/' + auth + '/sign-in', { email, password });
     const { session } = await json('/api/auth/session');
     assert.ok(session?.authenticated && session.provider === auth && session.user.id !== session.providerUserId);
@@ -135,7 +179,7 @@ try {
         assert.ok((await response.json()).error === 'No job for this admission');
         console.log('Verified empty webhook list and background admission lookup');
     }
-    const { hash, storageId, bytes } = await verifyStorage({ request, workspaceId, historyIncarnation, provider: storage });
+    const { hash, storageId, bytes } = await verifyStorage({ request, workspaceId, historyIncarnation, provider: storage, direct });
     const pull = await json('/api/sync/pull', { ...bound, historyIncarnation, cursor: 0, limit: 10 });
     assert.ok(pull.changes.some(change => change.pk === hash));
     if (!sqlite) {

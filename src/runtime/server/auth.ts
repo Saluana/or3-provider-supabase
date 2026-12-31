@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createError, deleteCookie, getCookie, isError, setCookie, type H3Event } from 'h3';
 import type { AuthProvider, ProviderSession } from '~~/server/auth/types';
+import { assertAccountOpen } from '~~/server/utils/account-deletion/registry';
 import { authConfig } from './config';
 
 type Credentials = { email: string; password: string };
@@ -12,7 +13,7 @@ const expired = new Set([
     'refresh_token_not_found', 'refresh_token_already_used',
 ]);
 
-function unavailable(): never {
+export function unavailable(): never {
     throw createError({ statusCode: 503, statusMessage: 'Sign-in service unavailable' });
 }
 
@@ -22,10 +23,10 @@ function record(value: unknown): value is Record<string, unknown> {
 
 // Only explicit GoTrue session errors mean the browser has signed out. For
 // example, a gateway rejecting the server's API key also responds with 401.
-async function request(path: string, body?: Record<string, string>, access?: string) {
+export async function request(path: string, body?: Record<string, string>, access?: string, method = body ? 'POST' : 'GET') {
     const { url, anonKey } = authConfig();
     const response = await fetch(`${url}/auth/v1/${path}`, {
-        method: body ? 'POST' : 'GET',
+        method,
         headers: {
             apikey: anonKey,
             ...(access ? { authorization: `Bearer ${access}` } : {}),
@@ -44,7 +45,12 @@ async function request(path: string, body?: Record<string, string>, access?: str
     const code = data.error_code;
     if (response.status >= 400 && response.status < 500 && typeof code === 'string') {
         if (expired.has(code)) return null;
-        if (['invalid_credentials', 'email_not_confirmed', 'user_banned'].includes(code)) {
+        if (['weak_password', 'same_password', 'validation_failed', 'email_address_invalid'].includes(code)) {
+            throw createError({ statusCode: 400, statusMessage: 'Check your email and password' });
+        }
+        if (['invalid_credentials', 'email_not_confirmed', 'user_banned', 'signup_disabled',
+            'user_already_exists', 'email_exists', 'otp_expired', 'reauthentication_needed',
+            'bad_code_verifier', 'flow_state_expired', 'flow_state_not_found'].includes(code)) {
             throw createError({ statusCode: 403, statusMessage: 'Sign-in denied' });
         }
     }
@@ -80,23 +86,33 @@ function verifiedSession(access: string, user: unknown) {
 async function grant(input: Credentials | { refresh_token: string }): Promise<Tokens | null> {
     const type = 'password' in input ? 'password' : 'refresh_token';
     const data = await request(`token?grant_type=${type}`, input);
-    if (!data) return null;
+    return data && issuedTokens(data);
+}
+
+export function issuedTokens(data: Record<string, unknown>): Tokens {
     const { access_token: access, refresh_token: refresh } = data;
     if (typeof access !== 'string' || !access || access.length > 3800 ||
         typeof refresh !== 'string' || !refresh || refresh.length > 3800) unavailable();
     return { access, refresh, ...verifiedSession(access, data.user) };
 }
 
-function cookieOptions() {
+export function cookieOptions() {
     return { httpOnly: true, sameSite: 'lax' as const, secure: process.env.NODE_ENV === 'production', path: '/' };
 }
 
-function prefix() {
+export function prefix() {
     const project = createHash('sha256').update(authConfig().url).digest('hex').slice(0, 16);
     return `${cookieOptions().secure ? '__Host-' : ''}or3_sb_${project}`;
 }
 
-function currentId(event: H3Event) {
+export const oauthCookieName = () => prefix() + '_oauth';
+
+function clearPendingOAuth(event: H3Event) {
+    const name = oauthCookieName();
+    if (getCookie(event, name)) deleteCookie(event, name, cookieOptions());
+}
+
+export function currentId(event: H3Event) {
     const id = getCookie(event, prefix());
     return id && sidPattern.test(id) ? id : undefined;
 }
@@ -118,6 +134,10 @@ function setCredentials(event: H3Event, tokens: Tokens) {
 export async function signIn(event: H3Event, credentials: Credentials, preflight: (session: ProviderSession) => Promise<void>) {
     const tokens = await grant(credentials);
     if (!tokens) throw createError({ statusCode: 403, statusMessage: 'Sign-in denied' });
+    await establishSession(event, tokens, preflight);
+}
+
+export async function establishSession(event: H3Event, tokens: Tokens, preflight: (session: ProviderSession) => Promise<void>) {
     try {
         await preflight(tokens.session);
     } catch (error) {
@@ -132,6 +152,7 @@ export async function signIn(event: H3Event, credentials: Credentials, preflight
         clearCredentials(event, previous);
     }
     setCredentials(event, tokens);
+    clearPendingOAuth(event);
     setCookie(event, prefix(), tokens.sid, { ...cookieOptions(), maxAge: lifetime });
 }
 
@@ -196,15 +217,56 @@ export async function signOut(event: H3Event) {
         return await revoke(event);
     } finally {
         if (sid) clearCredentials(event, sid);
+        clearPendingOAuth(event);
         deleteCookie(event, prefix(), cookieOptions());
     }
+}
+
+// Use only a fresh password grant for the current verified subject. Never
+// install the temporary session in the browser, including on a failed proof.
+export async function provePassword(session: ProviderSession, password: string) {
+    if (!session.user.email || !password || password.length > 512) return false;
+    const proof = await grant({ email: session.user.email, password });
+    if (!proof) return false;
+    try {
+        return proof.session.user.id === session.user.id &&
+            proof.session.user.email === session.user.email &&
+            proof.session.expiresAt.getTime() > Date.now();
+    } finally {
+        await request('logout?scope=local', {}, proof.access);
+    }
+}
+
+export async function updatePassword(access: string, id: string, password: string) {
+    const user = await request('user', { password }, access, 'PUT');
+    if (!user || user.id !== id) unavailable();
+}
+
+export async function changePassword(event: H3Event, credentials: Credentials, newPassword: string) {
+    const entry = await verifiedEntry(event);
+    if (!entry || entry.session.user.email?.toLowerCase() !== credentials.email.toLowerCase() ||
+        !await provePassword(entry.session, credentials.password)) {
+        throw createError({ statusCode: 403, statusMessage: 'Check your current password and account' });
+    }
+    assertAccountOpen(entry.session.provider, entry.session.user.id);
+    await updatePassword(entry.access, entry.session.user.id, newPassword);
+}
+
+// A broker can retrieve only a credential from the exact provider session
+// object verified for this request. Keep it out of serializable claims.
+const verifiedCredentials = new WeakMap<ProviderSession, string>();
+export function verifiedAccess(session: ProviderSession) {
+    return verifiedCredentials.get(session) ?? null;
 }
 
 export function createAuth(): AuthProvider {
     return {
         name: 'supabase',
         async getSession(event) {
-            return (await verifiedEntry(event))?.session ?? null;
+            const entry = await verifiedEntry(event);
+            if (!entry) return null;
+            verifiedCredentials.set(entry.session, entry.access);
+            return entry.session;
         },
     };
 }

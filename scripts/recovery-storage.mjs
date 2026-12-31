@@ -59,7 +59,7 @@ export function privateStorage(env) {
             method: body === undefined ? 'GET' : 'POST', body,
             redirect: 'error', signal: AbortSignal.timeout(120_000),
             headers: { apikey: key, authorization: 'Bearer ' + key, 'x-upsert': 'false',
-                'content-type': path === 'bucket' ? 'application/json' : 'application/octet-stream' },
+                'content-type': path === 'bucket' || path.startsWith('object/list/') ? 'application/json' : 'application/octet-stream' },
         });
         if (!response.ok) {
             if (allowMissing && [400, 404].includes(response.status)) {
@@ -88,13 +88,38 @@ export function privateStorage(env) {
         await response.body?.cancel();
     }
     return {
+        async *templates() {
+            async function* list(prefix) {
+                const seen = new Set();
+                for (let offset = 0; offset < 100000; offset += 100) {
+                    const response = await request('object/list/' + bucket, JSON.stringify({
+                        prefix, limit: 100, offset, sortBy: { column: 'name', order: 'asc' },
+                    }));
+                    const page = await response.json();
+                    if (!Array.isArray(page) || page.length > 100) throw new RecoveryError('Invalid object listing');
+                    for (const item of page) {
+                        if (!item?.name || seen.has(item.name)) throw new RecoveryError('Inconsistent object listing');
+                        seen.add(item.name);
+                        yield item;
+                    }
+                    if (page.length < 100) return;
+                }
+                throw new RecoveryError('Template listing exceeds archive limits');
+            }
+            for await (const folder of list('or3-template/')) {
+                if (folder.id || !/^[a-f0-9]{64}$/.test(folder.name)) throw new RecoveryError('Invalid template folder');
+                for await (const item of list('or3-template/' + folder.name + '/')) {
+                    yield { path: 'or3-template/' + folder.name + '/' + item.name, size: item.metadata?.size };
+                }
+            }
+        },
         async verify() {
             const data = await (await request('bucket/' + bucket)).json();
             if (data.id !== bucket || data.public !== false) throw new RecoveryError('Private bucket required');
         },
         async create() {
             // Even an existing *empty* bucket is ineligible. Do not accept a duplicate response.
-            const response = await request('bucket', JSON.stringify({ id: bucket, name: bucket, public: false }));
+            const response = await request('bucket', JSON.stringify({ id: bucket, name: bucket, public: false, file_size_limit: maxBytes }));
             await response.body?.cancel();
             await this.verify();
         },
@@ -163,4 +188,42 @@ export async function originals(tx, directory, storage, operation) {
         }
     }
     return { count, missing, missingDigest: absent.digest('hex') };
+}
+
+// Template objects are independent of file_meta. Archive the dedicated prefix
+// only, never incomplete signed PUTs or unrelated objects in the same bucket.
+export async function templates(directory, storage, operation, checksum) {
+    const index = join(directory, 'templates.json');
+    const entries = [];
+    let source;
+    if (operation === 'backup') source = storage.templates();
+    else {
+        const bytes = await readFileBounded(index, 16 * 1024 * 1024);
+        if (digest(bytes) !== checksum) throw new RecoveryError('Damaged template index');
+        source = JSON.parse(bytes.toString());
+        if (!Array.isArray(source)) throw new RecoveryError('Invalid template index');
+    }
+    for await (const { path, size } of source) {
+        const match = /^or3-template\/([a-f0-9]{64})\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(path);
+        if (!match || !Number.isSafeInteger(size) || size < 1 || size > 25 * 1024 * 1024 || entries.length >= 100000) {
+            throw new RecoveryError('Invalid template object');
+        }
+        const file = { path, size, hash: match[1], published: false };
+        const target = join(directory, 'media-' + match[2] + '.bin');
+        if (operation === 'backup') {
+            const bytes = await storage.download(file);
+            if (!bytes) throw new RecoveryError('Missing template object');
+            await writeFile(target, bytes, { ...exclusive, flush: true });
+        } else {
+            const bytes = await readFileBounded(target, size);
+            if (bytes.length !== size || digest(bytes) !== file.hash) throw new RecoveryError('Damaged template media');
+            if (operation === 'restore') await storage.restore(file, bytes);
+        }
+        entries.push({ path, size });
+    }
+    if (operation === 'backup') {
+        const value = JSON.stringify(entries);
+        await writeFile(index, value, { ...exclusive, flush: true });
+        return digest(value);
+    }
 }

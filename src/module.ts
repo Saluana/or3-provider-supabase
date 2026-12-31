@@ -10,9 +10,14 @@ export default defineNuxtModule({
         if (auth.provider === 'supabase') {
             addServerPlugin(resolve('runtime/server/register-auth'));
             addPlugin(resolve('runtime/plugins/auth.client'), { append: true });
-            for (const action of ['sign-in', 'sign-out']) {
+            for (const action of ['sign-in', 'sign-out', 'sign-up', 'verify', 'forgot-password',
+                'reset-password', 'change-password', 'oauth']) {
                 addServerHandler({ method: 'post', route: '/api/supabase/' + action,
                     handler: resolve('runtime/server/auth/' + action + '.post') });
+            }
+            for (const action of ['callback', 'options']) {
+                addServerHandler({ method: 'get', route: '/api/supabase/' + action,
+                    handler: resolve('runtime/server/auth/' + action + '.get') });
             }
         }
         if (storage?.enabled && storage.provider === 'supabase') {

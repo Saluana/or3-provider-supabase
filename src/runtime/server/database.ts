@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createError, isError } from 'h3';
 import postgres from 'postgres';
+import { localProviderEndpoint, providerEndpoint } from '~~/shared/cloud/local-provider-config';
 import { adminSchema } from './admin';
 import { workspaceSchema } from './workspace';
 import { syncSchema } from './sync';
@@ -9,10 +10,13 @@ import { connectSchema } from './connect-schema';
 import { jobsSchema } from './jobs-schema';
 import { webhookSchema } from './webhooks';
 import { upgradeSchema } from './upgrade-schema';
+import { pushHoldSchema } from './push-holds';
+import { databaseUpgradeSchema } from './database-upgrade';
 import { migrationDigests } from './migration-digests';
 
 export interface Database {
     ready(): Promise<postgres.Sql>;
+    probe?(): Promise<boolean | undefined>;
     close(): Promise<void>;
 }
 
@@ -43,6 +47,8 @@ async function migrate(sql: postgres.Sql) {
     const migrations = [
         [workspaceSchema, adminSchema, syncSchema, fileSchema].join('\n'),
         [connectSchema, jobsSchema, webhookSchema, upgradeSchema].join('\n'),
+        databaseUpgradeSchema,
+        pushHoldSchema,
     ];
     await sql.begin(async tx => {
         await tx`SET LOCAL search_path = pg_catalog`;
@@ -109,9 +115,11 @@ export function createDatabase(url: string): Database {
     async function initialize() {
         let pool: postgres.Sql | undefined;
         try {
-            const target = new URL(url);
-            if (!['postgres:', 'postgresql:'].includes(target.protocol) || !target.hostname) throw unavailable();
-            pool = postgres(url, {
+            const local = localProviderEndpoint(url, 'database');
+            const target = local ?? providerEndpoint(url, 'database', process.env.OR3_POSTGRES_CONNECTION);
+            if (!target) throw unavailable();
+            pool = postgres(target.href, {
+                ssl: local ? false : { rejectUnauthorized: true, servername: target.hostname },
                 max: 8, connect_timeout: 5, idle_timeout: 20, prepare: false,
                 onnotice: () => {},
             });
@@ -130,6 +138,15 @@ export function createDatabase(url: string): Database {
                 attempt = undefined;
                 throw error;
             });
+        },
+        async probe() {
+            if (closed) return false;
+            if (!attempt) return undefined;
+            const sql = await attempt;
+            const rows = await sql`SELECT version, digest FROM or3.migrations ORDER BY version
+                LIMIT ${migrationDigests.length + 1}`;
+            return rows.length === migrationDigests.length &&
+                rows.every((row, i) => row.version === i + 1 && row.digest === migrationDigests[i]);
         },
         async close() {
             if (closed) return;

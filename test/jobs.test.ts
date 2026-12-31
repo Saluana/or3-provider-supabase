@@ -19,7 +19,7 @@ it('registers a lazy durable provider with only supported execution capabilities
     registerJobs({ ready, close: vi.fn() });
     const provider = getBackgroundJobProviderById('postgresql')!;
     expect(supportsDurableBackgroundJobs(provider)).toBe(true);
-    expect(supportsClientToolHandoff(provider)).toBe(false);
+    expect(supportsClientToolHandoff(provider)).toBe(true);
     expect(supportsDelegationCoordination(provider)).toBe(false);
     expect(provider.getAbortController).toBeUndefined();
     expect(ready).not.toHaveBeenCalled();

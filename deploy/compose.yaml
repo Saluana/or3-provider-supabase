@@ -1,0 +1,20 @@
+services:
+  chat:
+    image: ${OR3_SOURCE_IMAGE:?Set OR3_SOURCE_IMAGE to the locally built, uniquely tagged image}
+    pull_policy: never
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    ports:
+      - "127.0.0.1:${OR3_SOURCE_PORT:-3088}:3000"
+    env_file:
+      - ${OR3_SERVER_ENV:?Set OR3_SERVER_ENV to an absolute protected server environment file}
+    environment:
+      NODE_ENV: production
+      NITRO_HOST: 0.0.0.0
+      NITRO_PORT: "3000"
+      OR3_STRICT_CONFIG: "true"
+    stop_grace_period: 45s

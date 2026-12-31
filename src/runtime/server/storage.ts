@@ -1,18 +1,23 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createError, getHeader, type H3Event } from 'h3';
 import { requireCan } from '~~/server/auth/can';
-import type { StorageGatewayAdapter } from '~~/server/storage/gateway/types';
+import type { PresignUploadResponse, StorageGatewayAdapter } from '~~/server/storage/gateway/types';
 import { getActiveSyncGatewayAdapter } from '~~/server/sync/gateway/registry';
 import { requireStorageControl, requireStorageSession, requireStorageAdapter } from '~~/server/utils/storage/control-request';
 import { requireStorageWorkspaceAccess } from '~~/server/utils/storage/workspace-access';
 import { resolveLiveStorageId } from '~~/server/utils/storage/live-storage';
+import { resolveDownloadPolicy } from '~~/server/utils/storage/download-policy';
+import { promote, signAttachment, signStagingUpload, stageName } from './storage-direct';
+import { templateMedia } from './storage-media';
+import { verifiedResponse } from './storage-stream';
 import type { Publication } from './file-sync';
 import { storageConfig } from './config';
-import { committedSize, maxBytes, objectIdentity, publish, readOriginal, verifyPrivateBucket } from './storage-objects';
+import { committedSize, maxBytes, objectIdentity, publish, verifiedRead, verifyOriginal, verifyPrivateBucket, withTransferSlot } from './storage-objects';
 
 type FileIdentity = ReturnType<typeof objectIdentity>;
 type Grant = FileIdentity & { userId: string; expiresAt: number; syncId: string } & (
     | { op: 'upload'; intentId?: string; mimeType: string; sizeBytes: number }
+    | { op: 'stage'; name: string; mimeType: string; sizeBytes: number }
     | { op: 'download'; disposition?: string }
 );
 const forbidden = () => createError({ statusCode: 403, statusMessage: 'Invalid or expired storage grant' });
@@ -71,13 +76,13 @@ async function authorize(event: H3Event, workspaceId: string, permission: Permis
     return { userId, recheck };
 }
 
-export async function openGrant<Op extends Grant['op']>(event: H3Event, op: Op) {
+export async function openGrant<Op extends 'upload' | 'download'>(event: H3Event, op: Op) {
     requireStorageControl(event);
     if (requireStorageAdapter().id !== 'supabase') throw createError({ statusCode: 404 });
-    const grant = verify(getHeader(event, grantHeader) ?? '', op) as Extract<Grant, { op: Op }>;
+    const grant = verify(getHeader(event, grantHeader) ?? '', op);
     const permission = op === 'upload' ? 'workspace.write' : 'workspace.read';
     const { recheck } = await authorize(event, grant.workspaceId, permission, grant.userId);
-    return { grant, recheck };
+    return { grant: grant as Extract<Grant, { op: Op }>, recheck };
 }
 
 export async function consume(event: H3Event, file: FileIdentity, mimeType: string, sizeBytes: number, intentId?: string) {
@@ -91,32 +96,53 @@ export async function consume(event: H3Event, file: FileIdentity, mimeType: stri
 export async function readLive(event: H3Event, file: FileIdentity, recheck: () => Promise<void>) {
     await verifyPrivateBucket();
     const size = await committedSize(file);
-    const bytes = await readOriginal(file, size);
-    const live = await resolveLiveStorageId(event, file.workspaceId, file.hash);
-    if (live.storageId !== file.storageId || live.sizeBytes !== size) throw createError({ statusCode: 404 });
-    await recheck();
-    return { bytes, live };
+    return verifiedRead(file, size, async () => {
+        const live = await resolveLiveStorageId(event, file.workspaceId, file.hash);
+        if (live.storageId !== file.storageId || live.sizeBytes !== size) throw createError({ statusCode: 404 });
+        await recheck();
+        return live;
+    });
 }
 
 export function createStorage(): StorageGatewayAdapter {
     return {
         id: 'supabase',
+        templateMedia,
         get atomicUploadQuota() { return syncGateway().capabilities?.atomicUploadQuota; },
 
-        async presignUpload(event, input) {
+        async presignUpload(event, input): Promise<PresignUploadResponse> {
             const file = objectIdentity(input.workspaceId, input.hash);
             const details = uploadDetails(input.mimeType, input.sizeBytes);
             const { userId, recheck } = await authorize(event, file.workspaceId, 'workspace.write');
             const sync = syncGateway();
             if (input.workspaceQuotaBytes !== undefined && !sync.reserveUploadIntent) throw unavailable();
-            await verifyPrivateBucket();
+            if (input.expectedStorageId !== undefined) throw createError({ statusCode: 409 });
+            const limit = await verifyPrivateBucket();
             const expiresAt = expires(input.expiresInMs);
-            const intentId = sync.reserveUploadIntent ? randomUUID() : undefined;
+            // Signed PUTs cannot enforce a per-intent byte ceiling. Keep hard
+            // quotas, uncapped buckets and unpaired sync on the gateway path.
+            const direct = storageConfig().transfers === 'direct' && sync.reserveUploadIntent &&
+                input.workspaceQuotaBytes === undefined && limit !== undefined && limit <= maxBytes;
+            const stage = direct ? stageName() : undefined;
+            const ticket = stage && sign({ op: 'stage', userId, ...file, ...details, name: stage, syncId: sync.id, expiresAt });
+            // Keep the underlying reservation secret even on a sync gateway
+            // that only checks workspace membership when consuming an intent.
+            const intentId = ticket ? signature('stage:' + ticket).toString('hex') :
+                sync.reserveUploadIntent ? randomUUID() : undefined;
             if (intentId) await sync.reserveUploadIntent!(event, {
                 intentId, workspaceId: file.workspaceId, hash: file.hash, ...details,
                 expiresAt: Math.floor(expiresAt / 1000), workspaceQuotaBytes: input.workspaceQuotaBytes,
             });
             try {
+                if (stage && ticket) {
+                    const url = await signStagingUpload(stage);
+                    await recheck();
+                    if (Date.now() >= expiresAt) throw forbidden();
+                    return {
+                        url, method: 'PUT', expiresAt, storageId: file.storageId, intentId: ticket,
+                        headers: { 'content-type': 'application/octet-stream', 'x-upsert': 'false' },
+                    };
+                }
                 await recheck();
                 const token = sign({ op: 'upload', userId, ...file, ...details, intentId, syncId: sync.id, expiresAt });
                 return {
@@ -141,22 +167,41 @@ export function createStorage(): StorageGatewayAdapter {
             const file = objectIdentity(body.workspace_id, body.hash, body.storage_id);
             const { mimeType, sizeBytes } = uploadDetails(body.mime_type, body.size_bytes);
             const { userId, recheck } = await authorize(event, file.workspaceId, 'workspace.write');
-            const paired = Boolean(syncGateway().consumeUploadIntent);
-            if (!paired) {
-                const grant = verify(body.intent_id, 'upload');
-                if (grant.op !== 'upload' || grant.userId !== userId || grant.storageId !== file.storageId ||
-                    grant.mimeType !== mimeType || grant.sizeBytes !== sizeBytes) throw forbidden();
-            }
-            await verifyPrivateBucket();
-            await readOriginal(file, sizeBytes);
-            await recheck();
-            await consume(event, file, mimeType, sizeBytes, paired ? body.intent_id : undefined);
-            await publish(file, sizeBytes);
             const sync = syncGateway() as ReturnType<typeof syncGateway> & Partial<Publication>;
+            const paired = Boolean(sync.consumeUploadIntent);
+            let intentId = body.intent_id;
+            let stage: Extract<Grant, { op: 'stage' }> | undefined;
+            if (!paired || intentId.includes('.')) {
+                const grant = verify(intentId, paired ? 'stage' : 'upload');
+                if (grant.op === 'download' || grant.userId !== userId || grant.storageId !== file.storageId ||
+                    grant.workspaceId !== file.workspaceId || grant.hash !== file.hash ||
+                    grant.mimeType !== mimeType || grant.sizeBytes !== sizeBytes) throw forbidden();
+                if (grant.op === 'stage') {
+                    stage = grant;
+                    intentId = signature('stage:' + intentId).toString('hex');
+                }
+            } else if (!/^[a-f0-9-]{36}$/.test(intentId)) throw forbidden();
+            const admit = async () => {
+                await recheck();
+                if (stage && Date.now() >= stage.expiresAt) throw forbidden();
+                await consume(event, file, mimeType, sizeBytes, paired ? intentId : undefined);
+            };
+            await verifyPrivateBucket();
+            await withTransferSlot(async () => {
+                if (stage) {
+                    await promote(file, stage.name, sizeBytes, admit);
+                    await recheck();
+                    if (Date.now() >= stage.expiresAt) throw forbidden();
+                } else {
+                    await verifyOriginal(file, sizeBytes);
+                    await admit();
+                }
+            });
+            await publish(file, sizeBytes);
             if (sync.id === 'postgresql') {
                 if (!sync.confirmUploadPublication) throw unavailable();
                 await sync.confirmUploadPublication(event, {
-                    ...file, intentId: body.intent_id, sizeBytes, mimeType,
+                    ...file, intentId, sizeBytes, mimeType,
                 });
             }
         },
@@ -166,7 +211,20 @@ export function createStorage(): StorageGatewayAdapter {
             const { userId, recheck } = await authorize(event, file.workspaceId);
             await verifyPrivateBucket();
             const sizeBytes = await committedSize(file);
-            if (input.verifyContent) await readOriginal(file, sizeBytes);
+            if (input.verifyContent) await withTransferSlot(() => verifyOriginal(file, sizeBytes));
+            if (storageConfig().transfers === 'direct' && !input.verifyContent && input.disposition === 'attachment') {
+                const live = await resolveLiveStorageId(event, file.workspaceId, file.hash);
+                if (live.storageId !== file.storageId || live.sizeBytes !== sizeBytes) throw createError({ statusCode: 404 });
+                const policy = resolveDownloadPolicy({ ...live, filename: live.name, requestedDisposition: 'attachment' });
+                const signed = await signAttachment(file, policy.filename, input.expiresInMs);
+                const current = await resolveLiveStorageId(event, file.workspaceId, file.hash);
+                if (current.storageId !== live.storageId || current.sizeBytes !== sizeBytes || current.name !== live.name) {
+                    throw createError({ statusCode: 404 });
+                }
+                await recheck();
+                if (Date.now() >= signed.expiresAt) throw forbidden();
+                return { ...signed, method: 'GET', storageId: file.storageId };
+            }
             await recheck();
             const expiresAt = expires(input.expiresInMs);
             const token = sign({ op: 'download', ...file, userId, syncId: syncGateway().id, expiresAt, disposition: input.disposition });
@@ -180,8 +238,8 @@ export function createStorage(): StorageGatewayAdapter {
         async readChatAttachment(event, input) {
             const file = objectIdentity(input.workspaceId, input.hash, input.storageId);
             const { recheck } = await authorize(event, file.workspaceId);
-            const { bytes } = await readLive(event, file, recheck);
-            return new Response(bytes);
+            const { bytes, live } = await readLive(event, file, recheck);
+            return verifiedResponse(bytes, live.sizeBytes);
         },
 
         async readBackupFile(event, input) {
@@ -190,9 +248,8 @@ export function createStorage(): StorageGatewayAdapter {
             const { recheck } = await authorize(event, file.workspaceId, 'workspace.settings.manage');
             await verifyPrivateBucket(input.signal);
             const size = await committedSize(file, input.signal);
-            const bytes = await readOriginal(file, size, input.signal);
-            await recheck();
-            return new Response(bytes);
+            const { bytes } = await verifiedRead(file, size, recheck, input.signal);
+            return verifiedResponse(bytes, size, input.signal);
         },
     };
 }

@@ -14,6 +14,10 @@ import { createWorkspaceStore } from '../src/runtime/server/workspace';
 import { createSync } from '../src/runtime/server/sync';
 import { committedSize, objectIdentity, publish, putOriginal, readOriginal } from '../src/runtime/server/storage-objects';
 import { expireRecoveryState, startRecoveryMaintenance } from '../src/runtime/server/recovery-maintenance';
+import { migrationDigests } from '../src/runtime/server/migration-digests';
+import { diagnostics } from '../src/runtime/server/diagnostics';
+import { deletionIdentity } from '../src/runtime/server/auth/deletion';
+import { templateMedia } from '../src/runtime/server/storage-media';
 import { privateStorage, verifyIdentities } from '../scripts/recovery-storage.mjs';
 
 vi.mock('~~/server/auth/session', () => ({
@@ -89,11 +93,12 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
         db.port !== '58672' || db.pathname !== '/postgres' || db.search || db.hash ||
         process.env.OR3_SUPABASE_URL !== 'http://127.0.0.1:58671') throw Error('Isolated CLI project required');
     const admin = postgres(db.href, { max: 1, onnotice() {} });
-    const urls = [new URL(db), new URL(db), new URL(db)];
+    const urls = [new URL(db), new URL(db), new URL(db), new URL(db)];
     for (const url of urls) url.pathname = '/recovery_' + randomUUID().replaceAll('-', '');
     const source = createDatabase(urls[0]!.href);
     const target = createDatabase(urls[1]!.href);
     const databaseOnly = createDatabase(urls[2]!.href);
+    const upgraded = createDatabase(urls[3]!.href);
     const from: NodeJS.ProcessEnv = { ...process.env, OR3_POSTGRES_DATABASE_URL: urls[0]!.href };
     const to = { ...process.env, OR3_POSTGRES_DATABASE_URL: urls[1]!.href, OR3_SUPABASE_BUCKET: 'or3-recovery-new' };
     let stage = 'isolated database creation';
@@ -122,6 +127,36 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
         const [workspace] = await bare`SELECT history, owner_user_id FROM or3.workspaces`;
         expect(workspace?.owner_user_id).toBe(userId);
         expect(workspace?.history).not.toBe(historyIncarnation);
+        stage = 'legacy archive import';
+        // A v2 COPY row has seven physical columns. Reproduce that exact shape
+        // using a real write and check that the migrated reader accepts it.
+        const before = createSync(databaseOnly);
+        const legacy = { ...bound, historyIncarnation: String(workspace!.history) };
+        await before.push(event, { ...legacy, ops: [{
+            id: randomUUID(), tableName: 'kv', pk: 'legacy', operation: 'put', status: 'pending',
+            attempts: 0, createdAt: 1, stamp: { clock: 1, hlc: '1', opId: randomUUID(), deviceId: randomUUID() },
+            payload: { id: 'legacy', name: 'legacy', value: 'preserved', created_at: 1, updated_at: 1, clock: 1 },
+        }] });
+        const v2 = join(cwd, 'legacy');
+        command({ OR3_POSTGRES_DATABASE_URL: urls[2]!.href }, ['backup', '--database-only', v2], true);
+        const manifest = JSON.parse(readFileSync(join(v2, 'manifest.json'), 'utf8'));
+        const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+        const columns = readFileSync(join(v2, 'changes.copy'), 'utf8').trimEnd().split('\t');
+        expect(columns.length).toBe(11);
+        const row = columns.slice(0, 7).join('\t') + '\n';
+        writeFileSync(join(v2, 'changes.copy'), row);
+        manifest.data.changes.sha256 = digest(row);
+        for (const extra of ['jobs', 'webhooks', 'webhook_deliveries', 'sync_evidence', 'push_holds']) delete manifest.data[extra];
+        manifest.migration = digest(JSON.stringify(migrationDigests.slice(0, 2)));
+        delete manifest.media;
+        writeFileSync(join(v2, 'manifest.json'), JSON.stringify(manifest));
+        await upgraded.ready();
+        command({ OR3_POSTGRES_DATABASE_URL: urls[3]!.href },
+            ['restore', '--database-only', v2, digest(JSON.stringify(manifest)), '--basic-auth-preserved'], true);
+        const reader = createSync(upgraded);
+        const version = await reader.getHistoryIncarnation!(event, scope);
+        const restoredLog = await reader.pull(event, { ...bound, historyIncarnation: version, cursor: 0, limit: 2 });
+        expect(restoredLog.changes[0]?.payload).toMatchObject({ value: 'preserved' });
         stage = 'preserved local Auth identity';
         const email = randomUUID() + '@example.test';
         const password = randomUUID() + 'Aa1!';
@@ -135,8 +170,23 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
             if (!response.ok) throw Error('Local Auth request failed');
             return response.json();
         }
+        stage = 'Auth diagnostics and dedicated synthetic subject removal';
+        expect((await diagnostics().check!(event)).result).toBe('passed');
+        const testEmail = randomUUID() + '@example.test';
+        const disposable = await localAuth('admin/users', { email: testEmail, password, email_confirm: true });
+        vi.stubEnv('OR3_ACCOUNT_DELETION_DEDICATED_SUPABASE', 'true');
+        const proof = { provider: 'supabase', user: { id: disposable.id, email: testEmail }, expiresAt: new Date(Date.now() + 60000) };
+        expect(await deletionIdentity.verify(proof, password)).toBe(true);
+        expect(await deletionIdentity.verify(proof, 'incorrect-password')).toBe(false);
+        await deletionIdentity.erase(disposable.id);
+        await deletionIdentity.erase(disposable.id);
+        stage = 'preserved local Auth identity';
         const subject = await localAuth('admin/users', { email, password, email_confirm: true });
         const account = await createWorkspaceStore(source).getOrCreateUser({ provider: 'supabase', providerUserId: subject.id });
+        stage = 'template media';
+        const artwork = Buffer.from('synthetic template body');
+        const media = await templateMedia.put(artwork, 'text/plain');
+        expect(Buffer.from(await templateMedia.read(media))).toEqual(artwork);
         stage = 'private originals';
         const deviceId = randomUUID();
         const bytes = [Buffer.from('live\0original'), Buffer.from('retained original'), Buffer.from('provisional'), Buffer.from('consume-before-put')];
@@ -186,10 +236,20 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
         expect((await sql`SELECT 1 FROM or3.upload_intents`).length).toBe(5);
         expect((await sql`SELECT 1 FROM or3.snapshots`).length).toBe(1);
 
+        await sql`INSERT INTO or3.rate_limits VALUES ('expired',1,0), ('active',2,9007199254740991)`;
+        await expireRecoveryState(source);
+        expect((await sql`SELECT hits FROM or3.rate_limits`).map(r => Number(r.hits))).toEqual([2]);
+        stage = 'settled integrations';
+        await sql`INSERT INTO or3.jobs (id,user_id,workspace_id,kind,started_at,activity_at,completed_at,status,phase,job)
+            VALUES ('done',${userId},${workspaceId},'chat',1,1,2,'complete','committed',
+                '{"status":"complete","historyPhase":"committed","content":"saved","execution":{"version":1,"apiKeyCiphertext":"fixture-secret"}}')`;
+        await sql`INSERT INTO or3.webhooks (id,scope,url,label,events,custom_hooks,signing_secret_enc,enabled,created_at,updated_at)
+            VALUES ('test','admin','https://fixture.invalid','test','[]','[]','fixture',true,1,1)`;
         stage = 'backup';
         const archive = join(cwd, 'archive');
         const backup = ['backup', '--supabase', archive];
         const checksum = command(from, backup, true);
+        expect(readFileSync(join(archive, 'jobs.copy'), 'utf8')).not.toContain('fixture-secret');
         expect(checksum).toMatch(/^[0-9a-f]{64}$/);
         const restore = ['restore', '--supabase', archive, checksum, '--basic-auth-preserved'];
         stage = 'refusals and rollback';
@@ -200,6 +260,7 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
             (id,workspace_id,user_id,provider,hash,mime_type,size_bytes,expires_at,storage_id,published)
             VALUES ('other', ${workspaceId}, ${userId}, 'fs', 'other', 'image/png', 1, 1, 'other', true)`;
         command(from, ['backup', '--supabase', join(cwd, 'mixed-storage')], false);
+        await sql`DELETE FROM or3.upload_intents WHERE id = 'other'`;
         await sql`INSERT INTO or3.jobs (id,user_id,workspace_id,kind,started_at,activity_at,status,phase,job)
             VALUES ('test',${userId},${workspaceId},'chat',1,1,'streaming','admission_pending','{}')`;
         command(from, ['backup', '--supabase', join(cwd, 'active-job')], false);
@@ -217,6 +278,13 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
 
         stage = 'restore';
         command(to, restore, true);
+        const [mediaHash] = media.split('/');
+        const copy = await privateStorage(to).download({ path: 'or3-template/' + media, size: artwork.length,
+            hash: mediaHash, published: false });
+        expect(copy).toEqual(artwork);
+        expect((await dest`SELECT enabled FROM or3.webhooks`)[0]?.enabled).toBe(false);
+        expect((await dest`SELECT job FROM or3.jobs`)[0]?.job).toMatchObject({ content: 'saved', execution: { version: 1 } });
+        expect(await dest`SELECT 1 FROM or3.rate_limits`).toHaveLength(0);
         stage = 'sign-in with restored membership';
         const login = await localAuth('token?grant_type=password', { email, password });
         const restored = await createWorkspaceStore(target).getUser!({ provider: 'supabase', providerUserId: login.user.id });
@@ -270,6 +338,6 @@ it.runIf(process.env.OR3_RECOVERY_FIXTURE)('restores exact private data, retaine
         throw Error('Recovery fixture failed during ' + stage + ' ' + line + ' ' + info + (code && /^[A-Z0-9]{5}$/.test(code) ? ' (' + code + ')' : ''));
     } finally {
         vi.unstubAllEnvs();
-        await Promise.all([source.close(), target.close(), databaseOnly.close(), admin.end()]);
+        await Promise.all([source.close(), target.close(), databaseOnly.close(), upgraded.close(), admin.end()]);
     }
 }, 120_000);

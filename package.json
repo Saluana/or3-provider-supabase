@@ -1,7 +1,7 @@
 {
   "name": "or3-provider-supabase",
-  "version": "0.0.0-local",
-  "private": true,
+  "version": "0.1.0",
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Saluana/or3-provider-supabase.git"
@@ -11,9 +11,10 @@
   "license": "MIT",
   "engines": { "node": ">=24" },
   "exports": { ".": "./dist/module.mjs", "./nuxt": { "import": "./dist/module.mjs" } },
-  "files": ["dist", "README.md", "CONNECT.md", "JOBS.md", "RECOVERY.md", "WEBHOOKS.md"],
+  "files": ["dist", "README.md", "AUTH.md", "STORAGE.md", "POSTGRESQL.md", "CONNECT.md", "JOBS.md", "RECOVERY.md", "WEBHOOKS.md"],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs",
     "test": "../or3-chat/node_modules/.bin/vitest run --maxWorkers=2",
     "test:local": "node scripts/local-check.mjs",
     "test:browser": "node ../or3-chat/scripts/compute/heavy-lock.mjs -- node scripts/local-check.mjs --browser",

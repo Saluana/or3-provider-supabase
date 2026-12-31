@@ -3,6 +3,7 @@ import { fetchClientSession } from '~/composables/auth/client-session-request';
 import { registerClientAuthStatusResolver } from '~/composables/auth/useClientAuthStatus.client';
 import { registerAuthUiAdapter, resolveAuthUiAdapter, unregisterAuthUiAdapter } from '~/core/auth-ui/registry';
 import { registerLockPageAdapter, resolveLockPageAdapter, unregisterLockPageAdapter } from '~/core/lock-page/registry';
+import { announceSession, authLink } from '../components/session';
 import SupabaseAccount from '../components/SupabaseAccount.client.vue';
 import SupabaseSignIn from '../components/SupabaseSignIn.client.vue';
 
@@ -13,6 +14,10 @@ export default defineNuxtPlugin(app => {
 
     registerAuthUiAdapter({ id, component: SupabaseAccount, signInComponent: SupabaseAccount });
     registerLockPageAdapter({ id, component: SupabaseSignIn });
+    if (new URLSearchParams(window.location.search).get('or3_oauth') === 'complete') {
+        authLink();
+        app.hook('app:mounted', announceSession);
+    }
     const account = resolveAuthUiAdapter(id);
     const lock = resolveLockPageAdapter(id);
     const unregister: unknown = registerClientAuthStatusResolver(async () => {

@@ -143,6 +143,7 @@ export function storageSync(db: Database): StorageMethods & Publication {
                 const rows = await tx`UPDATE or3.upload_intents SET published = true
                     WHERE id = ${intentId} AND workspace_id = ${workspaceId} AND user_id = ${userId}
                       AND provider = 'supabase' AND hash = ${requireDigest(input.hash)}
+                      AND expires_at > ${Math.floor(Date.now() / 1000)}
                       AND storage_id = ${storageId} AND size_bytes = ${sizeBytes} AND mime_type = ${mimeType}`;
                 if (!rows.count) fail(409, 'Upload publication mismatch');
             });

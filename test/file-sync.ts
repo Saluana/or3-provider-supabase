@@ -56,6 +56,8 @@ export async function verifyFileSync(adapter: SyncGatewayAdapter, event: H3Event
     const premature = await push([operation('file_meta', hash, 1, file)]);
     assert.equal(premature.results[0]?.errorCode, 'VALIDATION_ERROR');
     const gateway = adapter as SyncGatewayAdapter & Publication;
+    await assert.rejects(gateway.confirmUploadPublication(event, { ...receipt, storageId: 'different' }), { statusCode: 409 });
+    await assert.rejects(gateway.confirmUploadPublication(event, { ...receipt, mimeType: 'text/plain' }), { statusCode: 409 });
     await gateway.confirmUploadPublication(event, receipt);
     await gateway.confirmUploadPublication(event, receipt);
     const result = await push([

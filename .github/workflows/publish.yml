@@ -1,0 +1,95 @@
+name: Qualify and publish provider
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NUXT_TELEMETRY_DISABLED: '1'
+      OR3_LOCAL_PROVIDERS: 'false'
+      SSR_AUTH_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: or3-provider-supabase
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Saluana/or3-chat
+          ref: f41969d81ad20c989aa6704b560cb0361767f751
+          path: or3-chat
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.5.0'
+      - name: Check tag and registry
+        working-directory: or3-provider-supabase
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/or3-provider-supabase/$version")" = 404
+          fi
+      - working-directory: or3-chat
+        run: bun install --frozen-lockfile --backend=copyfile
+      - name: Check source and pack once
+        working-directory: or3-provider-supabase
+        run: |
+          bun install --frozen-lockfile --omit peer --ignore-scripts
+          bun run test
+          npm pack --pack-destination "$RUNNER_TEMP"
+          git diff --exit-code
+      - name: Build Chat from the packed module
+        working-directory: or3-chat
+        env:
+          SSR_AUTH_ENABLED: 'true'
+          OR3_AUTH_PROVIDER: supabase
+          OR3_SYNC_PROVIDER: postgresql
+          NUXT_PUBLIC_STORAGE_PROVIDER: supabase
+          OR3_CLOUD_SYNC_ENABLED: 'true'
+          OR3_CLOUD_STORAGE_ENABLED: 'true'
+          OR3_AUTH_REGISTRATION_MODE: open
+          OR3_AUTH_LOCK_PAGE_ENABLED: 'true'
+          OR3_STRICT_CONFIG: 'true'
+          NUXT_SECRETS_PROVIDER: ''
+        run: |
+          bun add "$RUNNER_TEMP"/or3-provider-supabase-*.tgz --ignore-scripts
+          node --input-type=module -e "import provider from 'or3-provider-supabase/nuxt'; if (typeof provider !== 'function') process.exit(1)"
+          bun run build
+          cd ../or3-provider-supabase
+          bun run type-check
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/or3-provider-supabase-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # The owner publishes the first qualified artifact and enables npm trust.
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.ref != 'refs/tags/v0.1.0'
+    needs: qualify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: npm-package
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+          registry-url: https://registry.npmjs.org
+      - run: npm publish or3-provider-supabase-*.tgz --access public --provenance

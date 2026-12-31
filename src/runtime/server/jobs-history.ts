@@ -17,6 +17,7 @@ import type { BackgroundJob } from '~~/server/utils/background-jobs/types';
 import { nextSyncClock } from '~~/shared/sync/prepare-sync-write';
 import type { PendingOp } from '~~/shared/sync/types';
 import { transaction, type Database } from './database';
+import { notifyWorkspace } from './sync-watch';
 import { push } from './sync-push';
 import { checkedVersion, type WorkspaceContext } from './sync-workspace';
 import { authorize, jobsError } from './jobs-common';
@@ -248,6 +249,7 @@ export function jobsHistory(db: Database): History {
     return {
         async retainChatToolResult(actor, input) {
             await transaction(db, tx => toolResult(tx, actor, input, true));
+            void notifyWorkspace(db, actor.workspaceId);
         },
         readChatToolResult(actor, input) {
             return transaction(db, tx => toolResult(tx, actor, input, false));
@@ -267,12 +269,16 @@ export function jobsHistory(db: Database): History {
                 return !!(await receipt(tx, actor, identity, admission && validateAdmission(actor, admission)))?.outcome;
             });
         },
-        admitChatGeneration(actor, input) {
-            return transaction(db, async tx => admit(tx, await authorize(tx, actor, true), validateAdmission(actor, input)));
+        async admitChatGeneration(actor, input) {
+            const result = await transaction(db, async tx => admit(tx, await authorize(tx, actor, true), validateAdmission(actor, input)));
+            if (!result.replayed) void notifyWorkspace(db, actor.workspaceId);
+            return result;
         },
-        finalizeChatGeneration(actor, { admission, snapshot }) {
-            return transaction(db, async tx => finalize(tx, await authorize(tx, actor, true),
+        async finalizeChatGeneration(actor, { admission, snapshot }) {
+            const result = await transaction(db, async tx => finalize(tx, await authorize(tx, actor, true),
                 validateAdmission(actor, admission), snapshot));
+            if (result.status === 'committed' && !result.replayed) void notifyWorkspace(db, actor.workspaceId);
+            return result;
         },
     };
 }

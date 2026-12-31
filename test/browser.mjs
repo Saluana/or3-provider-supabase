@@ -2,6 +2,7 @@
 // cookie policy, the lock screen, or teardown on browser sign-out.
 import { chromium } from '../../or3-chat/node_modules/playwright/index.mjs';
 import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
 import { syncScope, verifyStorage } from './storage-http.mjs';
 
 // Use the actual page origin, browser headers and HttpOnly cookies. Keep the
@@ -57,6 +58,31 @@ export async function verifyBrowser(origin, email, password, auth, storage) {
         if (basic) await signIn.first().click();
         await visible(form);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        if (!basic) {
+            stage = 'account options';
+            if (storage === 'supabase') {
+                await visible(button('Continue with Google'));
+                await visible(button('Continue with GitHub'));
+                if (process.argv.includes('--screenshots') && origin.endsWith(':58481')) {
+                    // Capture only the empty sign-in form, before typing any fixture secrets.
+                    await mkdir('test-results', { recursive: true });
+                    await page.evaluate(() => document.fonts.ready);
+                    for (const [width, height] of [[390, 844], [1440, 900]]) {
+                        await page.setViewportSize({ width, height });
+                        await page.screenshot({ path: 'test-results/signin-' + width + '.png', animations: 'disabled' });
+                    }
+                    await page.setViewportSize({ width: 390, height: 844 });
+                }
+            } else {
+                assert.equal(await button('Continue with Google').count(), 0);
+            }
+            await button('Create account').click();
+            await visible(button('Back to sign in'));
+            await button('Back to sign in').click();
+            await button('Forgot password?').click();
+            await visible(button('Send reset code'));
+            await button('Back to sign in').click();
+        }
         stage = 'invalid password';
         const emailInput = form.locator('input[type=email]');
         const passwordInput = form.locator('input[type=password]');
@@ -126,6 +152,14 @@ export async function verifyBrowser(origin, email, password, auth, storage) {
         stage = 'account menu';
         await button(account).first().click();
         await visible(button(signOut));
+        if (!basic) {
+            stage = 'password settings';
+            await button('Change password').click();
+            await visible(page.getByLabel('Current password', { exact: true }));
+            await visible(page.getByLabel('New password', { exact: true }));
+            await button('Cancel').click();
+            await visible(button(signOut));
+        }
         stage = 'sign-out';
         const ended = responseFor('sign-out');
         await button(signOut).click();

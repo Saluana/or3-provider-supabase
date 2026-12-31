@@ -10,7 +10,7 @@ export function localEnv(directory) {
         stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, SUPABASE_TELEMETRY_DISABLED: '1' },
     }));
     const db = new URL(status.DB_URL);
-    if (status.API_URL !== 'http://127.0.0.1:58371' || db.hostname !== '127.0.0.1' || db.port !== '58372' ||
+    if (status.API_URL !== 'http://127.0.0.1:58471' || db.hostname !== '127.0.0.1' || db.port !== '58472' ||
         !status.ANON_KEY || !status.SERVICE_ROLE_KEY) throw Error('Unexpected local stack');
     return {
         OR3_SUPABASE_URL: status.API_URL, OR3_POSTGRES_DATABASE_URL: status.DB_URL,

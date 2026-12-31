@@ -42,8 +42,8 @@ try {
     local('init');
     const original = readFileSync(config, 'utf8');
     const source = original.replace(/"project_id": "[^"]+"/, '"project_id": "' + project + '"')
-        .replace(/5432(\d)/g, '5837$1').replace(/8083/g, '58380');
-    if (!source.includes('"project_id": "' + project + '"') || !source.includes('"port": 58372')) {
+        .replace(/5432(\d)/g, '5847$1').replace(/8083/g, '58480');
+    if (!source.includes('"project_id": "' + project + '"') || !source.includes('"port": 58472')) {
         throw Error('Unexpected Supabase CLI configuration format');
     }
     writeFileSync(config, source);
@@ -51,13 +51,17 @@ try {
     checkAbsent();
     attempted = true;
     local('start', '--exclude', exclude);
-    check('check-db.mjs');
+    const smoke = process.argv.includes('--smoke');
+    if (!smoke) check('check-db.mjs');
     if (!process.argv.includes('--database-only')) {
         const browser = process.argv.includes('--browser') ? ['--browser'] : [];
+        if (browser.length && process.argv.includes('--screenshots')) browser.push('--screenshots');
         // Select each capability independently. An inactive role receives no credentials.
+        check('check-http.mjs', '--direct');
         for (const storage of [[], ['--fs']]) {
             for (const auth of [[], ['--basic']]) {
                 for (const db of [[], ['--sqlite']]) {
+                    if (smoke && (db.length || auth.length || storage.length)) continue;
                     check('check-http.mjs', ...db, ...auth, ...storage, ...browser);
                 }
             }

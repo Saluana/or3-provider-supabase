@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import postgres from 'postgres';
+import { localProviderEndpoint } from '~~/shared/cloud/local-provider-config';
 import { createError } from 'h3';
 import { requireCan } from '~~/server/auth/can';
 import { resolveSessionContext } from '~~/server/auth/session';
@@ -8,13 +11,76 @@ import { checkedVersion } from './sync-workspace';
 type Watch = NonNullable<SyncGatewayAdapter['watchVersion']>;
 type Row = { user_id: string; role: 'owner' | 'editor' | 'viewer'; history: string; head: string };
 type Listener = { userId: string; deliver(row?: Row): void; fail(error: unknown): void };
-type Group = { listeners: Set<Listener>; timer?: ReturnType<typeof setTimeout> };
+type Group = { listeners: Set<Listener>; timer?: ReturnType<typeof setTimeout>; polling?: boolean; dirty?: boolean };
+const channel = 'or3_sync_v1';
+const hint = (workspace: string) => createHash('sha256').update(workspace).digest('hex');
+
+// The transaction has already committed. An unavailable notification service
+// must never turn it into an apparent write failure. Payloads contain no data.
+export async function notifyWorkspace(db: Database, id: string) {
+    if (process.env.OR3_POSTGRESQL_LISTEN === 'false') return;
+    try {
+        const sql = await db.ready();
+        if (Number(sql.options.port[0]) !== 6543) await sql`SELECT pg_notify(${channel}, ${hint(id)})`;
+    } catch { /* Every subscriber also polls. */ }
+}
+
+const shutdown = new WeakMap<Database, () => Promise<void>>();
+export async function closeWatcher(db: Database) {
+    await shutdown.get(db)?.();
+    shutdown.delete(db);
+}
 
 // A single statement sees the head and live membership in the same snapshot.
 // Never share an authorization decision, callback, or previous head across tabs.
-export function workspaceWatcher(db: Database): Watch {
+export function workspaceWatcher(db: Database, url?: string): Watch {
     const groups = new Map<string, Group>();
+    const byHint = new Map<string, string>();
+    let listenerPool: postgres.Sql | undefined;
+    let closing = Promise.resolve();
+    function release() {
+        const old = listenerPool;
+        listenerPool = undefined;
+        if (old) closing = closing.then(() => old.end({ timeout: 1 })).catch(() => {});
+        return closing;
+    }
+    if (url) shutdown.set(db, async () => {
+        for (const group of groups.values()) {
+            clearTimeout(group.timer);
+            group.listeners.clear();
+        }
+        groups.clear();
+        byHint.clear();
+        await release();
+    });
+    function wake(id: string, group: Group) {
+        if (group.dirty) return;
+        group.dirty = true;
+        if (group.polling) return;
+        clearTimeout(group.timer);
+        group.timer = setTimeout(poll, 0, id, group);
+    }
+    function listen() {
+        if (listenerPool || !url || process.env.OR3_POSTGRESQL_LISTEN === 'false') return;
+        // The URL is the same validated server-only value as the main pool.
+        // Close the entire LISTEN session on final unsubscribe, including any
+        // driver-managed reconnect. Transaction poolers cannot pin a session.
+        const target = new URL(url);
+        if (target.port === '6543') return;
+        const pool = listenerPool = postgres(url, { max: 1, prepare: false, connect_timeout: 5, onnotice: () => {},
+            ssl: localProviderEndpoint(url, 'database') ? false : { rejectUnauthorized: true, servername: target.hostname } });
+        void pool.listen(channel, value => {
+            if (pool !== listenerPool) return;
+            const id = byHint.get(value);
+            const group = id && groups.get(id);
+            if (id && group) wake(id, group);
+        }, () => {
+            if (pool === listenerPool) for (const [id, group] of groups) wake(id, group);
+        }).catch(() => { if (pool === listenerPool) void release(); });
+    }
     async function poll(id: string, group: Group) {
+        group.polling = true;
+        group.dirty = false;
         const listeners = [...group.listeners];
         const ids = [...new Set(listeners.map(listener => listener.userId))];
         try {
@@ -31,7 +97,8 @@ export function workspaceWatcher(db: Database): Watch {
         } catch (error) {
             for (const listener of listeners) if (group.listeners.has(listener)) listener.fail(error);
         }
-        if (group.listeners.size) group.timer = setTimeout(poll, 3000, id, group);
+        group.polling = false;
+        if (group.listeners.size) group.timer = setTimeout(poll, group.dirty ? 0 : 3000, id, group);
     }
 
     return async (event, { workspaceId }, onVersion, onError) => {
@@ -44,7 +111,7 @@ export function workspaceWatcher(db: Database): Watch {
         if (!group) {
             group = { listeners: new Set() };
             groups.set(workspaceId, group);
-            group.timer = setTimeout(poll, 0, workspaceId, group);
+            byHint.set(hint(workspaceId), workspaceId);
         }
         let last: string | undefined;
         const listener: Listener = {
@@ -63,10 +130,14 @@ export function workspaceWatcher(db: Database): Watch {
             },
         };
         group.listeners.add(listener);
+        wake(workspaceId, group);
+        listen();
         function stop() {
             if (!group?.listeners.delete(listener) || group.listeners.size) return;
             clearTimeout(group.timer);
             groups.delete(workspaceId);
+            byHint.delete(hint(workspaceId));
+            if (!groups.size) void release();
         }
         return stop;
     };

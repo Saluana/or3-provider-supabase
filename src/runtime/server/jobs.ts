@@ -1,3 +1,6 @@
+import { backgroundClientToolDigest, backgroundClientToolTokenDigest } from '~~/shared/chat/background-client-tool-claim';
+import { backgroundJobClientToolIdentity } from '~~/server/utils/background-jobs/client-tool-identity';
+import { toolCallFingerprint } from '~~/shared/chat/tool-ledger';
 import { fingerprint } from './fingerprint';
 import { randomUUID } from 'node:crypto';
 import type { TransactionSql } from 'postgres';
@@ -5,7 +8,7 @@ import { registerBackgroundJobProvider } from '~~/server/utils/background-jobs/r
 import { getJobConfig } from '~~/server/utils/background-jobs/store';
 import { getScopedAdmissionKey } from '~~/server/utils/background-jobs/admission-cancels';
 import {
-    getChatJobExecution, type BackgroundJob, type BackgroundJobConfig, type CreateJobParams,
+    getChatJobExecution, type BackgroundJob, type BackgroundJobConfig, type BackgroundJobExecution, type CreateJobParams,
     type DurableBackgroundJobProvider, type GenerationHistoryPhase, type TerminalGenerationSnapshot,
 } from '~~/server/utils/background-jobs/types';
 import { readRequestUsage } from '~~/shared/chat/compaction';
@@ -26,7 +29,7 @@ function admissionKey(params: CreateJobParams) {
     }
     const chat = getChatJobExecution(params);
     if (!chat?.history || params.syncProviderId !== 'postgresql' || params.historyPhase !== 'admission_pending' ||
-        chat.delegationRecoveryPolicy || chat.clientToolCall || chat.media || chat.modelDispatch !== 'ready' ||
+        chat.delegationRecoveryPolicy || chat.clientToolCall || chat.delegationWait || chat.delegationDispatch || chat.modelDispatch !== 'ready' ||
         !/^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]+$/.test(chat.apiKeyCiphertext)) {
         throw jobsError(400, 'Unsupported chat execution');
     }
@@ -47,7 +50,16 @@ async function create(tx: TransactionSql, params: CreateJobParams, config: Backg
     // One short admission gate across all pools. Under READ COMMITTED the
     // following statements see the winning admission or Stop before capacity.
     await tx`SELECT pg_advisory_xact_lock(hashtext('or3:jobs:admission'))`;
-    await authorize(tx, { workspaceId, userId }, true);
+    const ctx = await authorize(tx, { workspaceId, userId }, true);
+    const media = getChatJobExecution(params)?.media;
+    if (media) {
+        const [principal] = await tx`SELECT 1 FROM or3.users WHERE id=${userId}
+            AND provider=${media.provider} AND provider_user_id=${media.providerUserId}`;
+        if (!principal || media.incarnation !== ctx.history || !media.storage ||
+            (media.credential !== null && !/^[a-f0-9]{64}$/.test(media.credential))) {
+            throw jobsError(409, 'Media admission changed');
+        }
+    }
     if (key) {
         const [existing] = await tx<Row[]>`SELECT job FROM or3.jobs
             WHERE user_id = ${userId} AND admission_key = ${key} FOR UPDATE`;
@@ -55,6 +67,7 @@ async function create(tx: TransactionSql, params: CreateJobParams, config: Backg
             const job = existing.job;
             if (job.execution.workspaceId !== workspaceId || job.kind !== kind || job.threadId !== threadId ||
                 job.messageId !== messageId || job.generationId !== generationId || job.model !== model ||
+                fingerprint(getChatJobExecution(job)?.media ?? null) !== fingerprint(media ?? null) ||
                 fingerprint(getChatJobExecution(job)?.history ?? null) !== fingerprint(getChatJobExecution(params)?.history ?? null)) {
                 throw jobsError(409, 'Admission already belongs to another request');
             }
@@ -133,6 +146,7 @@ async function claim(tx: TransactionSql, id: string | undefined, owner: string, 
     if (!owner || !Number.isSafeInteger(until) || until <= now) return null;
     const [row] = await tx<Row[]>`SELECT job FROM or3.jobs
         WHERE kind = 'chat' AND status = 'streaming' AND phase = 'ready'
+            AND job->'execution'->'clientToolCall' IS NULL
             AND (lease_until IS NULL OR lease_until <= ${Math.min(now, Date.now())})
             ${id === undefined ? tx`` : tx`AND id = ${id}`}
         ORDER BY started_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`;
@@ -186,6 +200,25 @@ function transition(job: Job, phase: GenerationHistoryPhase) {
     return true;
 }
 
+function sameAdmission(prior: BackgroundJobExecution, next: BackgroundJobExecution) {
+    return next.version === 1 && !!next.history && !!next.modelDispatch &&
+        !next.delegationWait && !next.delegationRecoveryPolicy && !next.delegationDispatch &&
+        !next.cancellationRequestedAt && next.workspaceId === prior.workspaceId &&
+        next.apiKeyCiphertext === prior.apiKeyCiphertext && next.credentialSource === prior.credentialSource &&
+        fingerprint(next.history) === fingerprint(prior.history) &&
+        fingerprint(next.media ?? null) === fingerprint(prior.media ?? null);
+}
+
+function reviewedCall(job: Job, callId: string, token: string) {
+    const execution = getChatJobExecution(job);
+    const call = execution?.clientToolCall;
+    const identity = backgroundJobClientToolIdentity(job);
+    if (job.status !== 'streaming' || job.historyPhase !== 'ready' || execution?.cancellationRequestedAt ||
+        !call || call.callId !== callId || !identity || backgroundClientToolDigest(identity) !== backgroundClientToolTokenDigest(token))
+        return;
+    return call;
+}
+
 export function createJobs(db: Database, config: () => BackgroundJobConfig = getJobConfig): DurableBackgroundJobProvider {
     function mutate<T>(id: string, missing: T, apply: (job: Job) => T, user?: string) {
         return transaction(db, async tx => {
@@ -194,6 +227,37 @@ export function createJobs(db: Database, config: () => BackgroundJobConfig = get
             if (!row) return missing;
             const result = apply(row.job);
             if (result !== false) await save(tx, row.job);
+            return result;
+        });
+    }
+    // A parked job has no worker lease. A browser must prove both the exact
+    // reviewed call and current write access before claiming or settling it.
+    function handoff<T>(id: string, userId: string, rejected: T, apply: (job: Job) => T) {
+        return transaction(db, async tx => {
+            // Match creation's workspace-before-job lock order on retry.
+            const [scope] = await tx<{ workspace_id: string }[]>`SELECT workspace_id FROM or3.jobs
+                WHERE id=${id} AND user_id=${userId}`;
+            if (!scope) return rejected;
+            const workspaceId = scope.workspace_id;
+            const state = await authorize(tx, { workspaceId, userId }, true);
+            const [row] = await tx<Row[]>`SELECT job FROM or3.jobs WHERE id=${id} AND user_id=${userId}
+                AND workspace_id=${workspaceId} AND status='streaming' AND phase='ready' AND lease_until IS NULL FOR UPDATE`;
+            if (!row || row.job.execution.workspaceId !== workspaceId) return rejected;
+            const { job } = row;
+            const execution = getChatJobExecution(job);
+            if (!execution?.history || (execution.media && execution.media.incarnation !== state.history)) return rejected;
+            const [eligible] = await tx`SELECT 1 FROM or3.chat_generations g JOIN or3.records a
+                ON a.workspace_id=g.workspace_id AND a.table_name='messages' AND a.pk=g.message_id AND a.version=g.admitted_version
+                JOIN or3.records t ON t.workspace_id=g.workspace_id AND t.table_name='threads' AND t.pk=g.thread_id
+                WHERE g.workspace_id=${workspaceId} AND g.user_id=${userId} AND g.generation_id=${job.generationId!}
+                AND g.admission_id=${execution.history.admissionId} AND g.outcome IS NULL
+                AND NOT t.deleted AND t.payload->>'deleted'='false'`;
+            if (!eligible) return rejected;
+            const result = apply(job);
+            if (result !== rejected) {
+                job.lastActivityAt = Date.now();
+                await save(tx, job);
+            }
             return result;
         });
     }
@@ -278,12 +342,42 @@ export function createJobs(db: Database, config: () => BackgroundJobConfig = get
                 const prior = getChatJobExecution(job);
                 if (!prior || job.status !== 'streaming' || !owns(job, owner)) return false;
                 if (prior.cancellationRequestedAt) stopped();
-                if (!execution.history || fingerprint(prior.history) !== fingerprint(execution.history) ||
-                    prior.workspaceId !== execution.workspaceId || prior.apiKeyCiphertext !== execution.apiKeyCiphertext ||
-                    execution.clientToolCall || execution.delegationWait || execution.delegationRecoveryPolicy ||
-                    execution.media || execution.version !== 1 || !execution.modelDispatch) return false;
+                if (!sameAdmission(prior, execution) || prior.clientToolCall) return false;
+                const call = execution.clientToolCall;
+                if (call) {
+                    const pending = execution.pendingToolCalls?.[0];
+                    if (execution.modelDispatch !== 'ready' || call.claimToken || call.claimExpiresAt ||
+                        pending?.id !== call.callId || pending.function.name !== call.name ||
+                        pending.function.arguments !== call.arguments || call.definition.function.name !== call.name ||
+                        toolCallFingerprint(call.name, call.arguments) !== call.argumentFingerprint) return false;
+                    delete job.leaseOwner;
+                    delete job.leaseExpiresAt;
+                }
                 job.execution = execution;
                 job.lastActivityAt = Date.now();
+                return true;
+            });
+        },
+        claimClientToolCall(id, user, callId, token, until) {
+            return handoff<Job | null>(id, user, null, job => {
+                const call = reviewedCall(job, callId, token);
+                if (!call || !Number.isSafeInteger(until) || until <= Date.now() ||
+                    (call.claimToken && (call.claimExpiresAt ?? 0) > Date.now())) return null;
+                call.claimToken = token;
+                call.claimExpiresAt = until;
+                call.claimFingerprint = toolCallFingerprint(call.name, call.arguments);
+                return job;
+            });
+        },
+        settleClientToolCall(id, user, callId, token, execution, toolCalls) {
+            return handoff(id, user, false, job => {
+                const call = reviewedCall(job, callId, token);
+                if (!call || call.claimToken !== token || (call.claimExpiresAt ?? 0) <= Date.now() ||
+                    call.claimFingerprint !== toolCallFingerprint(call.name, call.arguments) ||
+                    !sameAdmission(getChatJobExecution(job)!, execution) || execution.clientToolCall ||
+                    execution.modelDispatch !== 'ready' || !execution.checkpointedToolCallIds?.includes(callId)) return false;
+                job.execution = execution;
+                job.tool_calls = toolCalls;
                 return true;
             });
         },
