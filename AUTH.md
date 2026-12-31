@@ -4,6 +4,8 @@ Select `SSR_AUTH_ENABLED=true` and `OR3_AUTH_PROVIDER=supabase`. Supply `OR3_SUP
 
 ## Email and account access
 
+If an account request stalls, the form becomes available again after one minute. OR3 does not automatically repeat the request. A change may already have reached the server, so check your account or inbox before resubmitting.
+
 Enable Email in Supabase Auth. Enable **Confirm email** for deployed projects. Remote registration checks the project's Auth settings and refuses enrollment if automatic email confirmation is enabled or the setting cannot be verified. A disposable CLI project can auto-confirm synthetic addresses.
 
 In Supabase Auth, replace the confirmation and recovery links in the **Confirm signup** and **Reset password** templates with one-time codes. Include `{{ .Token }}` in each message, for example `Your OR3 verification code is {{ .Token }}`. Use 6–10 digits and a short expiration. OR3 verifies the code on the server. Default link templates are incompatible with the in-app code screens.

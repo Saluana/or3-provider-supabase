@@ -1,16 +1,28 @@
 export type Action = 'sign-in' | 'sign-out' | 'sign-up' | 'verify' | 'forgot-password' | 'reset-password' | 'change-password' | 'oauth';
 
 export async function accountRequest(action: Action, input: Record<string, string> = {}) {
-    const response = await fetch(`/api/supabase/${action}`, {
-        method: 'POST', cache: 'no-store', redirect: 'error',
-        headers: { 'content-type': 'application/json', 'x-or3-cloud-intent': 'mutation' },
-        body: JSON.stringify(input),
-    });
-    if (!response.ok) return { status: response.status };
-    const data = await response.json();
-    if (data?.ok !== true) throw new Error('Could not confirm account change');
-    if (action === 'sign-in' || action === 'sign-out' || data.authenticated === true) announceSession();
-    return { status: 200, authenticated: data.authenticated === true, url: data.url as string | undefined };
+    // The account modal cannot be dismissed while a mutation is pending.
+    // Bound both the request and response body without replaying the action.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+    try {
+        const response = await fetch(`/api/supabase/${action}`, {
+            method: 'POST', signal: controller.signal, cache: 'no-store', redirect: 'error',
+            headers: { 'content-type': 'application/json', 'x-or3-cloud-intent': 'mutation' },
+            body: JSON.stringify(input),
+        });
+        if (!response.ok) return { status: response.status };
+        const data: unknown = await response.json();
+        if (!data || typeof data !== 'object' || !('ok' in data) || data.ok !== true) {
+            throw new Error('Could not confirm account change');
+        }
+        const authenticated = 'authenticated' in data && data.authenticated === true;
+        if (action === 'sign-in' || action === 'sign-out' || authenticated) announceSession();
+        const url = 'url' in data && typeof data.url === 'string' ? data.url : undefined;
+        return { status: 200, authenticated, url };
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 // Announce a change only. The host owns session comparison, workspace
