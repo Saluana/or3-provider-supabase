@@ -19,7 +19,7 @@ For both modes the host file policy, 50 MiB provider limit and bucket limit appl
 
 Use **Admin → System → Storage usage** as an owner. The read-only observation covers active metadata, retained metadata, unexpired reservations and up to 10,000 objects under the selected workspace's canonical prefix, including publication markers. Look for incomplete results in the report. Concurrent changes can affect pagination. This excludes staging and template assets and cannot determine billed capacity, quota headroom or eligibility for deletion. Refresh provider status to check private bucket access.
 
-If the private bucket lookup fails, OR3 reports storage as unavailable so downloads can retry. Check the configured bucket if this persists.
+If the private bucket lookup fails or an object request reports a missing bucket, OR3 reports storage as unavailable (503) so downloads can retry. When an object returns an ambiguous 404, OR3 checks the private bucket again before reporting a missing file. Check the configured bucket if this persists.
 
 Retry an uncertain commit with the same intent, exact metadata and original account before expiry. After expiry, keep the original locally and obtain a fresh grant. Existing bytes must match before replay can succeed. On a mismatch, preserve the bucket and database and investigate before restoring from a verified backup. Never overwrite the object or clear a receipt to force publication. See [recovery](RECOVERY.md) for archive scope. Staging objects are temporary and cannot establish a published original. Preserve template assets with their matching publication records when moving a deployment.
 

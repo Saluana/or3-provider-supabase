@@ -148,6 +148,37 @@ describe('private storage gateway', () => {
         expect((await transfer(signed)).status).toBe(404);
     });
 
+    it.each(['marker', 'original'])('distinguishes bucket loss during the %s read from an absent file', async step => {
+        const grant = await storage.presignUpload(event, input);
+        const file = { ...input, storageId: grant.storageId! };
+        objects.set(file.storageId, Buffer.from('abc'));
+        objects.set(file.storageId + '.committed', Buffer.from('3'));
+        host.sync.queryCanonicalStorage.mockResolvedValue({ items: [{ kind: 'metadata', ...file }], hasMore: false });
+        const signed = await storage.presignDownload(event, file);
+        const upstream = vi.spyOn(globalThis, 'fetch');
+        const failRead = (response: Response) => {
+            upstream.mockResolvedValueOnce(Response.json({ id: 'private', public: false }));
+            if (step === 'original') upstream.mockResolvedValueOnce(new Response('3'));
+            upstream.mockResolvedValueOnce(response);
+        };
+
+        // Explicit bucket errors stay retryable even if the bucket recovers immediately.
+        failRead(Response.json({ statusCode: '404', error: 'Not Found', message: 'Bucket not found' }, { status: 400 }));
+        expect((await transfer(signed)).status).toBe(503);
+        failRead(Response.json({ code: 'NoSuchBucket' }, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+
+        failRead(new Response(null, { status: 404 }));
+        upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+        expect(String(upstream.mock.calls.at(-1)?.[0])).toMatch(/bucket\/private$/);
+        expect(await (await transfer(signed)).text()).toBe('abc');
+
+        objects.delete(file.storageId + (step === 'marker' ? '.committed' : ''));
+        expect((await transfer(signed)).status).toBe(404);
+        expect(String(upstream.mock.calls.at(-1)?.[0])).toMatch(/bucket\/private$/);
+    });
+
     it('rejects oversized files before reserving quota or signing staging uploads', async () => {
         host.limit = 2;
         await expect(storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 }))

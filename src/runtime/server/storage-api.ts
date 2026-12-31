@@ -59,13 +59,21 @@ async function request(path: string, options: RequestOptions = {}) {
     }).catch(() => { throw unavailable(); });
     if (response.ok && response.status !== 206) return response;
     // Some Storage versions return HTTP 400 with a logical 404/409.
-    const error = await json(response).catch(() => null) as { statusCode?: unknown; error?: unknown } | null;
+    const error = await json(response).catch(() => null) as {
+        statusCode?: unknown; code?: unknown; error?: unknown; message?: unknown;
+    } | null;
     const code = Number(error?.statusCode) || response.status;
+    // Storage may report a missing bucket on the object route, even
+    // immediately after a successful preflight. Never forward its error text.
+    if ([error?.code, error?.error, error?.message].some(value =>
+        typeof value === 'string' && /no[ _-]*such[ _-]*bucket|bucket[ _-]*(?:not[ _-]*found|does not exist)/i.test(value)
+    )) throw unavailable();
     if (bytes && (code === 409 || error?.error === 'Duplicate')) return null;
     if (!bytes && (code === 404 || error?.error === 'Not Found')) {
-        // A bucket lookup says nothing about a particular file. Returning
-        // 404 here would park a valid download for missing-file reconciliation.
+        // Only park a missing file if its bucket is still available.
+        // Bucket lookups terminate here without recursively probing.
         if (path.startsWith('bucket/')) throw unavailable();
+        await verifyPrivateBucket(signal);
         throw missing();
     }
     if (code === 413) throw createError({ statusCode: 413, statusMessage: 'File exceeds bucket limit' });
