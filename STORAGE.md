@@ -23,7 +23,7 @@ If the private bucket lookup fails, OR3 reports storage as unavailable so downlo
 
 Retry an uncertain commit with the same intent, exact metadata and original account before expiry. After expiry, keep the original locally and obtain a fresh grant. Existing bytes must match before replay can succeed. On a mismatch, preserve the bucket and database and investigate before restoring from a verified backup. Never overwrite the object or clear a receipt to force publication. See [recovery](RECOVERY.md) for archive scope. Staging objects are temporary and cannot establish a published original. Preserve template assets with their matching publication records when moving a deployment.
 
-Direct mode checks up to 250 staged objects every 15 minutes. Only correctly named scratch objects whose issue time and Storage creation time are both older than 24 hours qualify. This is best effort and can lag under load. It stops when direct mode is disabled. Reverting to standard mode leaves canonical keys unchanged and does not revoke existing bearer links.
+Direct mode scans up to 10,000 staged objects (250 per page) every 15 minutes. Only correctly named scratch objects whose issue time and Storage creation time are both older than 24 hours qualify. This is best effort and can lag under load. It stops when direct mode is disabled. Reverting to standard mode leaves canonical keys unchanged and does not revoke existing bearer links.
 
 Canonical originals, publication markers and consumed quota charges are retained. There is no qualified immutable generation coordinator or atomic deletion barrier for this pair. Generation restores, physical cleanup of workspace originals and destructive GC remain disabled. No schema migration is required for transfer mode changes.
 

@@ -14,17 +14,39 @@ async function list(prefix: string, limit: number, offset: number, signal: Abort
     return data as { id: string; name: string; metadata: { size: number }; created_at: string }[];
 }
 
+function isExpiredStage(
+    row: { id?: unknown; name?: unknown; created_at?: unknown } | null | undefined,
+    cutoff: number,
+): row is { id: string; name: string; created_at: string } {
+    return Boolean(row?.id && typeof row.name === 'string' && typeof row.created_at === 'string'
+        && stagePattern.test(row.name) && Number(row.name.slice(0, 13)) < cutoff && Date.parse(row.created_at) < cutoff);
+}
+
 // Only the private scratch namespace is disposable. Never pass user-provided
 // prefixes, canonical IDs, hashes or candidates from a usage scan to DELETE.
 export async function expireStaging() {
     const signal = AbortSignal.timeout(20_000);
     await verifyPrivateBucket(signal);
     const cutoff = Date.now() - 86_400_000;
-    const rows = await list('or3-staging/', 250, 0, signal);
-    const keys = rows.filter(row => row?.id && typeof row.name === 'string' && stagePattern.test(row.name)
-        && Number(row.name.slice(0, 13)) < cutoff && Date.parse(row.created_at) < cutoff)
-        .map(row => 'or3-staging/' + row.name);
-    await removePrivate(keys, signal);
+    const pageSize = 250;
+    const maxPages = 40;
+    let offset = 0;
+    const attempted = new Set<string>();
+    for (let page = 0; page < maxPages; page++) {
+        signal.throwIfAborted();
+        const rows = await list('or3-staging/', pageSize, offset, signal);
+        const keys: string[] = [];
+        for (const row of rows) {
+            if (!isExpiredStage(row, cutoff)) continue;
+            const key = 'or3-staging/' + row.name;
+            if (attempted.has(key)) continue;
+            attempted.add(key);
+            keys.push(key);
+        }
+        await removePrivate(keys, signal);
+        if (rows.length < pageSize) break;
+        offset += rows.length - keys.length;
+    }
 }
 
 export function startStagingExpiry() {

@@ -325,6 +325,64 @@ it('limits cleanup to expired random staging names confirmed old by Storage', as
     expect(host.removed).toHaveBeenCalledTimes(1);
 });
 
+it('paginates staging expiry past non-expiring prefixes and mixed pages without deleting ineligible keys', async () => {
+    const now = Date.now();
+    const old = new Date(now - 2 * 86400000);
+    const fresh = new Date(now - 60_000);
+    const makeStage = (ts: number, n: number) =>
+        `${String(ts).padStart(13, '0')}-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const entries: { id: string | null; name: string; created_at: string }[] = [
+        // 250 non-expiring entries sorting before valid timestamp-prefixed staging names
+        ...Array.from({ length: 125 }, (_, i) => ({
+            id: null, name: `00-folder-${String(i).padStart(4, '0')}`, created_at: old.toISOString(),
+        })),
+        ...Array.from({ length: 125 }, (_, i) => ({
+            id: `nonstage-${i}`, name: `01-keep-${String(i).padStart(4, '0')}`, created_at: old.toISOString(),
+        })),
+        // Mixed page after offset 250: 100 fresh (old prefix but fresh created_at) + 160 expired + 5 fresh current
+        ...Array.from({ length: 100 }, (_, i) => ({
+            id: `clock-${i}`, name: makeStage(old.getTime() + i, i), created_at: fresh.toISOString(),
+        })),
+        ...Array.from({ length: 160 }, (_, i) => ({
+            id: `exp-${i}`, name: makeStage(old.getTime() + 1000 + i, i), created_at: old.toISOString(),
+        })),
+        ...Array.from({ length: 5 }, (_, i) => ({
+            id: `new-${i}`, name: makeStage(now - 1000 + i, i), created_at: fresh.toISOString(),
+        })),
+    ].sort((a, b) => a.name.localeCompare(b.name));
+    const expectedExpired = entries
+        .filter(e => e.id?.startsWith('exp-'))
+        .map(e => 'or3-staging/' + e.name);
+    const retained = new Map(entries.map(e => [e.name, e]));
+    host.list.mockImplementation(({ offset = 0, limit = 250 }: { offset?: number; limit?: number }) =>
+        [...retained.values()].sort((a, b) => a.name.localeCompare(b.name)).slice(offset, offset + limit));
+    host.removed.mockImplementation((prefixes: string[]) => {
+        for (const key of prefixes) retained.delete(key.replace(/^or3-staging\//, ''));
+    });
+
+    await expireStaging();
+
+    const deleted = host.removed.mock.calls.flatMap(call => call[0] as string[]);
+    expect(deleted.sort()).toEqual(expectedExpired.sort());
+    expect(retained.size).toBe(250 + 100 + 5);
+    expect([...retained.values()].some(e => e.id?.startsWith('exp-'))).toBe(false);
+
+    // Also verify back-to-back >250 expired keys and stale-list termination without duplicate deletes.
+    host.list.mockClear();
+    host.removed.mockClear();
+    const staleRows = Array.from({ length: 260 }, (_, i) => ({
+        id: `stale-${i}`, name: makeStage(old.getTime() + 5000 + i, i), created_at: old.toISOString(),
+    }));
+    // Simulate a lagging listing that never drops deleted rows during the same sweep.
+    host.list.mockImplementation(({ offset = 0, limit = 250 }: { offset?: number; limit?: number }) =>
+        staleRows.slice(offset, offset + limit));
+    host.removed.mockImplementation(() => {});
+    await expireStaging();
+    const staleDeleted = host.removed.mock.calls.flatMap(call => call[0] as string[]);
+    expect(staleDeleted).toHaveLength(260);
+    expect(new Set(staleDeleted).size).toBe(260);
+});
+
 it('reports bounded partial usage without leaking keys or accepting a payload-selected workspace', async () => {
     const ctx = { enabled: true, provider: 'supabase', session: { workspace: { id: input.workspaceId } } } as
         Parameters<NonNullable<typeof storageAdmin.runAction>>[3];
