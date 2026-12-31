@@ -4,7 +4,7 @@ import type { ReadableStream } from 'node:stream/web';
 import { createError, eventHandler, getHeader, type H3Event } from 'h3';
 import { requireMutationOrigin } from '~~/server/utils/security/mutation-guard';
 import { consume, openGrant, uploadDetails } from './storage';
-import { putOriginal, verifyPrivateBucket, withTransferSlot } from './storage-objects';
+import { putOriginal, verifyUploadBucket, withTransferSlot } from './storage-objects';
 
 async function readUpload(event: H3Event, size: number, hash: string, expiresAt: number) {
     const declared = getHeader(event, 'content-length');
@@ -30,7 +30,7 @@ export default eventHandler(async event => {
     return withTransferSlot(async () => {
         const bytes = await readUpload(event, sizeBytes, grant.hash, grant.expiresAt);
         try {
-            await verifyPrivateBucket();
+            await verifyUploadBucket(sizeBytes);
             await recheck();
             if (Date.now() >= grant.expiresAt) throw createError({ statusCode: 408, statusMessage: 'Upload expired' });
             // Charge verified bytes before durable storage. A failed PUT can be

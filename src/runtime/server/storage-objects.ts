@@ -1,10 +1,20 @@
 import { createHash } from 'node:crypto';
 import { createError } from 'h3';
-import { boundedBytes, insert, missing, read } from './storage-api';
+import { boundedBytes, insert, missing, read, verifyPrivateBucket } from './storage-api';
 import { discard, maxBytes, verifiedBody, verifyBytes, type VerifiedBody } from './storage-stream';
 
-export { verifyPrivateBucket } from './storage-api';
+export { verifyPrivateBucket };
 export { maxBytes } from './storage-stream';
+
+// Consumed quota receipts survive expiry. Reject a known bucket mismatch
+// before reserving and again before writing if the policy changed in flight.
+export async function verifyUploadBucket(sizeBytes: number) {
+    const limit = await verifyPrivateBucket();
+    if (limit !== undefined && sizeBytes > limit) {
+        throw createError({ statusCode: 413, statusMessage: 'File exceeds bucket limit' });
+    }
+    return limit;
+}
 
 // Bound simultaneous verification per Nitro process. Reject excess
 // work before reading the body so clients can retry without holding queue slots.

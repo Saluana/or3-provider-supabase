@@ -131,6 +131,24 @@ describe('private storage gateway', () => {
         await expect(storage.readBackupFile!(event, file)).rejects.toMatchObject({ statusCode: 409 });
     });
 
+    it('rejects oversized files before reserving quota or signing staging uploads', async () => {
+        host.limit = 2;
+        await expect(storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 }))
+            .rejects.toMatchObject({ statusCode: 413 });
+        host.transfers = 'direct';
+        await expect(storage.presignUpload(event, input)).rejects.toMatchObject({ statusCode: 413 });
+        expect(host.sync.reserveUploadIntent).not.toHaveBeenCalled();
+    });
+
+    it('rechecks the bucket limit before consuming a quota receipt', async () => {
+        host.limit = 3;
+        const grant = await storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 });
+        host.limit = 2;
+        expect((await transfer(grant, 'abc')).status).toBe(413);
+        expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+        expect(objects.size).toBe(0);
+    });
+
     it('refuses public buckets and compensates a failed post-reservation authorization', async () => {
         isPublic = true;
         await expect(storage.presignUpload(event, input)).rejects.toMatchObject({ statusCode: 503 });
@@ -198,6 +216,10 @@ it('isolates direct staging, verifies promotion and binds exact replay to the is
     await expect(storage.commit!(event, { ...payload, mime_type: 'image/png' })).rejects.toMatchObject({ statusCode: 403 });
     await expect(storage.commit!(event, { ...payload, workspace_id: 'other' })).rejects.toMatchObject({ statusCode: 404 });
     expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    host.limit = 2;
+    await expect(storage.commit!(event, payload)).rejects.toMatchObject({ statusCode: 413 });
+    expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    host.limit = 3;
     host.sync.consumeUploadIntent.mockRejectedValueOnce(new Error('expired'));
     await expect(storage.commit!(event, payload)).rejects.toThrow('expired');
     expect(objects.has(grant.storageId!)).toBe(false);
