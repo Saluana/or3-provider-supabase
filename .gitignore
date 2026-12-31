@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env*
+.supabase/
+*.tgz
+.DS_Store
+coverage/
+*.log
+*.sqlite*
+supabase/.temp/
+supabase/.branches/
