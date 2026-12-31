@@ -182,6 +182,9 @@ export function createStorage(): StorageGatewayAdapter {
                 }
             } else if (!/^[a-f0-9-]{36}$/.test(intentId)) throw forbidden();
             const admit = async () => {
+                // Staging verification can outlast the preflight policy.
+                // Check again before consuming the reservation.
+                if (stage) await verifyUploadBucket(sizeBytes);
                 await recheck();
                 if (stage && Date.now() >= stage.expiresAt) throw forbidden();
                 await consume(event, file, mimeType, sizeBytes, paired ? intentId : undefined);

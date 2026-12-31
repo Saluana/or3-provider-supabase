@@ -241,6 +241,38 @@ it('bounds transfer buffering and releases slots after failure', async () => {
     await expect(withTransferSlot(async () => true)).resolves.toBe(true);
 });
 
+it('rechecks a bucket limit lowered while the staged response is pending', async () => {
+    host.transfers = 'direct';
+    const grant = await storage.presignUpload(event, input);
+    const stage = new URL(grant.url).pathname.split('/private/')[1]!;
+    objects.set(stage, Buffer.from('abc'));
+    const payload = {
+        workspace_id: input.workspaceId, hash: input.hash, intent_id: grant.intentId,
+        storage_id: grant.storageId, storage_provider_id: 'supabase', mime_type: input.mimeType, size_bytes: 3,
+    };
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const upstream = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        if (String(url).endsWith('/' + stage)) {
+            started.resolve();
+            await release.promise;
+        }
+        return upstream(url, init);
+    });
+    const commit = storage.commit!(event, payload);
+    await started.promise;
+    host.limit = 2;
+    release.resolve();
+    await expect(commit).rejects.toMatchObject({ statusCode: 413 });
+    expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    expect(objects.has(grant.storageId!)).toBe(false);
+    expect(objects.has(grant.storageId! + '.committed')).toBe(false);
+    host.limit = 3;
+    await storage.commit!(event, payload);
+    expect(host.sync.consumeUploadIntent).toHaveBeenCalledTimes(1);
+});
+
 it('isolates direct staging, verifies promotion and binds exact replay to the issuing user', async () => {
     host.transfers = 'direct';
     const grant = await storage.presignUpload(event, input);
