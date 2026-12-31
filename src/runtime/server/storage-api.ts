@@ -22,7 +22,7 @@ export async function boundedBytes(response: Response, limit: number) {
     return Buffer.concat(parts, total);
 }
 
-async function json(response: Response, limit = 16_384) {
+async function json(response: Response, limit = 16_384): Promise<unknown> {
     try { return JSON.parse((await boundedBytes(response, limit)).toString()); }
     catch { throw unavailable(); }
 }
@@ -59,19 +59,24 @@ async function request(path: string, options: RequestOptions = {}) {
     }).catch(() => { throw unavailable(); });
     if (response.ok && response.status !== 206) return response;
     // Some Storage versions return HTTP 400 with a logical 404/409.
-    const error = await json(response).catch(() => null);
+    const error = await json(response).catch(() => null) as { statusCode?: unknown; error?: unknown } | null;
     const code = Number(error?.statusCode) || response.status;
     if (bytes && (code === 409 || error?.error === 'Duplicate')) return null;
-    if (!bytes && (code === 404 || error?.error === 'Not Found')) throw missing();
+    if (!bytes && (code === 404 || error?.error === 'Not Found')) {
+        // A bucket lookup says nothing about a particular file. Returning
+        // 404 here would park a valid download for missing-file reconciliation.
+        if (path.startsWith('bucket/')) throw unavailable();
+        throw missing();
+    }
     if (code === 413) throw createError({ statusCode: 413, statusMessage: 'File exceeds bucket limit' });
     throw unavailable();
 }
 
 export async function verifyPrivateBucket(signal?: AbortSignal): Promise<number | undefined> {
     const response = await request('bucket/' + bucketPath(), { signal });
-    const data = response && await json(response);
+    const data = response && await json(response) as { id?: unknown; public?: unknown; file_size_limit?: unknown } | null;
     if (data?.id !== storageConfig().bucket || data.public !== false) throw unavailable();
-    return Number.isSafeInteger(data.file_size_limit) && data.file_size_limit > 0 ? data.file_size_limit : undefined;
+    return typeof data.file_size_limit === 'number' && Number.isSafeInteger(data.file_size_limit) && data.file_size_limit > 0 ? data.file_size_limit : undefined;
 }
 
 export async function read(key: string, signal?: AbortSignal) {

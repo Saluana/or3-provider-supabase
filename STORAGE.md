@@ -19,6 +19,8 @@ For both modes the host file policy, 50 MiB provider limit and bucket limit appl
 
 Use **Admin → System → Storage usage** as an owner. The read-only observation covers active metadata, retained metadata, unexpired reservations and up to 10,000 objects under the selected workspace's canonical prefix, including publication markers. Look for incomplete results in the report. Concurrent changes can affect pagination. This excludes staging and template assets and cannot determine billed capacity, quota headroom or eligibility for deletion. Refresh provider status to check private bucket access.
 
+If the private bucket lookup fails, OR3 reports storage as unavailable so downloads can retry. Check the configured bucket if this persists.
+
 Retry an uncertain commit with the same intent, exact metadata and original account before expiry. After expiry, keep the original locally and obtain a fresh grant. Existing bytes must match before replay can succeed. On a mismatch, preserve the bucket and database and investigate before restoring from a verified backup. Never overwrite the object or clear a receipt to force publication. See [recovery](RECOVERY.md) for archive scope. Staging objects are temporary and cannot establish a published original. Preserve template assets with their matching publication records when moving a deployment.
 
 Direct mode checks up to 250 staged objects every 15 minutes. Only correctly named scratch objects whose issue time and Storage creation time are both older than 24 hours qualify. This is best effort and can lag under load. It stops when direct mode is disabled. Reverting to standard mode leaves canonical keys unchanged and does not revoke existing bearer links.

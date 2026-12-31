@@ -131,6 +131,23 @@ describe('private storage gateway', () => {
         await expect(storage.readBackupFile!(event, file)).rejects.toMatchObject({ statusCode: 409 });
     });
 
+    it('keeps bucket outages retryable while preserving missing object responses', async () => {
+        const grant = await storage.presignUpload(event, input);
+        const file = { ...input, storageId: grant.storageId! };
+        objects.set(file.storageId, Buffer.from('abc'));
+        objects.set(file.storageId + '.committed', Buffer.from('3'));
+        host.sync.queryCanonicalStorage.mockResolvedValue({ items: [{ kind: 'metadata', ...file }], hasMore: false });
+        const signed = await storage.presignDownload(event, file);
+        const upstream = vi.spyOn(globalThis, 'fetch');
+        upstream.mockResolvedValueOnce(Response.json({ statusCode: '404' }, { status: 400 }));
+        expect((await transfer(signed)).status).toBe(503);
+        upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+        expect(await (await transfer(signed)).text()).toBe('abc');
+        objects.delete(file.storageId);
+        expect((await transfer(signed)).status).toBe(404);
+    });
+
     it('rejects oversized files before reserving quota or signing staging uploads', async () => {
         host.limit = 2;
         await expect(storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 }))
