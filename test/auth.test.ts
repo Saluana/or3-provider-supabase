@@ -167,6 +167,34 @@ describe('Supabase password sessions', () => {
         for (const cookie of cookies(end)) expect(cookie).toContain('Max-Age=0');
     });
 
+    it.each(['headers', 'body'])('releases stalled account requests at %s without replaying them', async phase => {
+        vi.useFakeTimers();
+        try {
+            const dispatchEvent = vi.fn();
+            vi.stubGlobal('window', { dispatchEvent });
+            fetchMock.mockImplementationOnce(async (_, init) => {
+                const stall = () => new Promise<never>((_, reject) => {
+                    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+                });
+                if (phase === 'headers') return stall();
+                const response = Response.json({ ok: true });
+                response.json = stall;
+                return response;
+            });
+            const request = changeSession('sign-in', credentials).catch((error: Error) => error.name);
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(fetchMock.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+            expect(await request).toBe('AbortError');
+            expect(dispatchEvent).not.toHaveBeenCalled();
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            fetchMock.mockResolvedValueOnce(Response.json({}, { status: 403 }));
+            expect(await changeSession('sign-in', credentials)).toBe(403);
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('announces confirmed identity changes without persisting credentials', async () => {
         const dispatchEvent = vi.fn();
         const setItem = vi.fn();

@@ -131,6 +131,72 @@ describe('private storage gateway', () => {
         await expect(storage.readBackupFile!(event, file)).rejects.toMatchObject({ statusCode: 409 });
     });
 
+    it('keeps bucket outages retryable while preserving missing object responses', async () => {
+        const grant = await storage.presignUpload(event, input);
+        const file = { ...input, storageId: grant.storageId! };
+        objects.set(file.storageId, Buffer.from('abc'));
+        objects.set(file.storageId + '.committed', Buffer.from('3'));
+        host.sync.queryCanonicalStorage.mockResolvedValue({ items: [{ kind: 'metadata', ...file }], hasMore: false });
+        const signed = await storage.presignDownload(event, file);
+        const upstream = vi.spyOn(globalThis, 'fetch');
+        upstream.mockResolvedValueOnce(Response.json({ statusCode: '404' }, { status: 400 }));
+        expect((await transfer(signed)).status).toBe(503);
+        upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+        expect(await (await transfer(signed)).text()).toBe('abc');
+        objects.delete(file.storageId);
+        expect((await transfer(signed)).status).toBe(404);
+    });
+
+    it.each(['marker', 'original'])('distinguishes bucket loss during the %s read from an absent file', async step => {
+        const grant = await storage.presignUpload(event, input);
+        const file = { ...input, storageId: grant.storageId! };
+        objects.set(file.storageId, Buffer.from('abc'));
+        objects.set(file.storageId + '.committed', Buffer.from('3'));
+        host.sync.queryCanonicalStorage.mockResolvedValue({ items: [{ kind: 'metadata', ...file }], hasMore: false });
+        const signed = await storage.presignDownload(event, file);
+        const upstream = vi.spyOn(globalThis, 'fetch');
+        const failRead = (response: Response) => {
+            upstream.mockResolvedValueOnce(Response.json({ id: 'private', public: false }));
+            if (step === 'original') upstream.mockResolvedValueOnce(new Response('3'));
+            upstream.mockResolvedValueOnce(response);
+        };
+
+        // Explicit bucket errors stay retryable even if the bucket recovers immediately.
+        failRead(Response.json({ statusCode: '404', error: 'Not Found', message: 'Bucket not found' }, { status: 400 }));
+        expect((await transfer(signed)).status).toBe(503);
+        failRead(Response.json({ code: 'NoSuchBucket' }, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+
+        failRead(new Response(null, { status: 404 }));
+        upstream.mockResolvedValueOnce(new Response(null, { status: 404 }));
+        expect((await transfer(signed)).status).toBe(503);
+        expect(String(upstream.mock.calls.at(-1)?.[0])).toMatch(/bucket\/private$/);
+        expect(await (await transfer(signed)).text()).toBe('abc');
+
+        objects.delete(file.storageId + (step === 'marker' ? '.committed' : ''));
+        expect((await transfer(signed)).status).toBe(404);
+        expect(String(upstream.mock.calls.at(-1)?.[0])).toMatch(/bucket\/private$/);
+    });
+
+    it('rejects oversized files before reserving quota or signing staging uploads', async () => {
+        host.limit = 2;
+        await expect(storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 }))
+            .rejects.toMatchObject({ statusCode: 413 });
+        host.transfers = 'direct';
+        await expect(storage.presignUpload(event, input)).rejects.toMatchObject({ statusCode: 413 });
+        expect(host.sync.reserveUploadIntent).not.toHaveBeenCalled();
+    });
+
+    it('rechecks the bucket limit before consuming a quota receipt', async () => {
+        host.limit = 3;
+        const grant = await storage.presignUpload(event, { ...input, workspaceQuotaBytes: 10 });
+        host.limit = 2;
+        expect((await transfer(grant, 'abc')).status).toBe(413);
+        expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+        expect(objects.size).toBe(0);
+    });
+
     it('refuses public buckets and compensates a failed post-reservation authorization', async () => {
         isPublic = true;
         await expect(storage.presignUpload(event, input)).rejects.toMatchObject({ statusCode: 503 });
@@ -175,6 +241,38 @@ it('bounds transfer buffering and releases slots after failure', async () => {
     await expect(withTransferSlot(async () => true)).resolves.toBe(true);
 });
 
+it('rechecks a bucket limit lowered while the staged response is pending', async () => {
+    host.transfers = 'direct';
+    const grant = await storage.presignUpload(event, input);
+    const stage = new URL(grant.url).pathname.split('/private/')[1]!;
+    objects.set(stage, Buffer.from('abc'));
+    const payload = {
+        workspace_id: input.workspaceId, hash: input.hash, intent_id: grant.intentId,
+        storage_id: grant.storageId, storage_provider_id: 'supabase', mime_type: input.mimeType, size_bytes: 3,
+    };
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const upstream = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        if (String(url).endsWith('/' + stage)) {
+            started.resolve();
+            await release.promise;
+        }
+        return upstream(url, init);
+    });
+    const commit = storage.commit!(event, payload);
+    await started.promise;
+    host.limit = 2;
+    release.resolve();
+    await expect(commit).rejects.toMatchObject({ statusCode: 413 });
+    expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    expect(objects.has(grant.storageId!)).toBe(false);
+    expect(objects.has(grant.storageId! + '.committed')).toBe(false);
+    host.limit = 3;
+    await storage.commit!(event, payload);
+    expect(host.sync.consumeUploadIntent).toHaveBeenCalledTimes(1);
+});
+
 it('isolates direct staging, verifies promotion and binds exact replay to the issuing user', async () => {
     host.transfers = 'direct';
     const grant = await storage.presignUpload(event, input);
@@ -198,6 +296,10 @@ it('isolates direct staging, verifies promotion and binds exact replay to the is
     await expect(storage.commit!(event, { ...payload, mime_type: 'image/png' })).rejects.toMatchObject({ statusCode: 403 });
     await expect(storage.commit!(event, { ...payload, workspace_id: 'other' })).rejects.toMatchObject({ statusCode: 404 });
     expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    host.limit = 2;
+    await expect(storage.commit!(event, payload)).rejects.toMatchObject({ statusCode: 413 });
+    expect(host.sync.consumeUploadIntent).not.toHaveBeenCalled();
+    host.limit = 3;
     host.sync.consumeUploadIntent.mockRejectedValueOnce(new Error('expired'));
     await expect(storage.commit!(event, payload)).rejects.toThrow('expired');
     expect(objects.has(grant.storageId!)).toBe(false);
@@ -284,6 +386,64 @@ it('limits cleanup to expired random staging names confirmed old by Storage', as
     isPublic = true;
     await expect(expireStaging()).rejects.toMatchObject({ statusCode: 503 });
     expect(host.removed).toHaveBeenCalledTimes(1);
+});
+
+it('paginates staging expiry past non-expiring prefixes and mixed pages without deleting ineligible keys', async () => {
+    const now = Date.now();
+    const old = new Date(now - 2 * 86400000);
+    const fresh = new Date(now - 60_000);
+    const makeStage = (ts: number, n: number) =>
+        `${String(ts).padStart(13, '0')}-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const entries: { id: string | null; name: string; created_at: string }[] = [
+        // 250 non-expiring entries sorting before valid timestamp-prefixed staging names
+        ...Array.from({ length: 125 }, (_, i) => ({
+            id: null, name: `00-folder-${String(i).padStart(4, '0')}`, created_at: old.toISOString(),
+        })),
+        ...Array.from({ length: 125 }, (_, i) => ({
+            id: `nonstage-${i}`, name: `01-keep-${String(i).padStart(4, '0')}`, created_at: old.toISOString(),
+        })),
+        // Mixed page after offset 250: 100 fresh (old prefix but fresh created_at) + 160 expired + 5 fresh current
+        ...Array.from({ length: 100 }, (_, i) => ({
+            id: `clock-${i}`, name: makeStage(old.getTime() + i, i), created_at: fresh.toISOString(),
+        })),
+        ...Array.from({ length: 160 }, (_, i) => ({
+            id: `exp-${i}`, name: makeStage(old.getTime() + 1000 + i, i), created_at: old.toISOString(),
+        })),
+        ...Array.from({ length: 5 }, (_, i) => ({
+            id: `new-${i}`, name: makeStage(now - 1000 + i, i), created_at: fresh.toISOString(),
+        })),
+    ].sort((a, b) => a.name.localeCompare(b.name));
+    const expectedExpired = entries
+        .filter(e => e.id?.startsWith('exp-'))
+        .map(e => 'or3-staging/' + e.name);
+    const retained = new Map(entries.map(e => [e.name, e]));
+    host.list.mockImplementation(({ offset = 0, limit = 250 }: { offset?: number; limit?: number }) =>
+        [...retained.values()].sort((a, b) => a.name.localeCompare(b.name)).slice(offset, offset + limit));
+    host.removed.mockImplementation((prefixes: string[]) => {
+        for (const key of prefixes) retained.delete(key.replace(/^or3-staging\//, ''));
+    });
+
+    await expireStaging();
+
+    const deleted = host.removed.mock.calls.flatMap(call => call[0] as string[]);
+    expect(deleted.sort()).toEqual(expectedExpired.sort());
+    expect(retained.size).toBe(250 + 100 + 5);
+    expect([...retained.values()].some(e => e.id?.startsWith('exp-'))).toBe(false);
+
+    // Also verify back-to-back >250 expired keys and stale-list termination without duplicate deletes.
+    host.list.mockClear();
+    host.removed.mockClear();
+    const staleRows = Array.from({ length: 260 }, (_, i) => ({
+        id: `stale-${i}`, name: makeStage(old.getTime() + 5000 + i, i), created_at: old.toISOString(),
+    }));
+    // Simulate a lagging listing that never drops deleted rows during the same sweep.
+    host.list.mockImplementation(({ offset = 0, limit = 250 }: { offset?: number; limit?: number }) =>
+        staleRows.slice(offset, offset + limit));
+    host.removed.mockImplementation(() => {});
+    await expireStaging();
+    const staleDeleted = host.removed.mock.calls.flatMap(call => call[0] as string[]);
+    expect(staleDeleted).toHaveLength(260);
+    expect(new Set(staleDeleted).size).toBe(260);
 });
 
 it('reports bounded partial usage without leaking keys or accepting a payload-selected workspace', async () => {

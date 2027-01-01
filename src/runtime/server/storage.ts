@@ -12,7 +12,7 @@ import { templateMedia } from './storage-media';
 import { verifiedResponse } from './storage-stream';
 import type { Publication } from './file-sync';
 import { storageConfig } from './config';
-import { committedSize, maxBytes, objectIdentity, publish, verifiedRead, verifyOriginal, verifyPrivateBucket, withTransferSlot } from './storage-objects';
+import { committedSize, maxBytes, objectIdentity, publish, verifiedRead, verifyOriginal, verifyPrivateBucket, verifyUploadBucket, withTransferSlot } from './storage-objects';
 
 type FileIdentity = ReturnType<typeof objectIdentity>;
 type Grant = FileIdentity & { userId: string; expiresAt: number; syncId: string } & (
@@ -117,7 +117,7 @@ export function createStorage(): StorageGatewayAdapter {
             const sync = syncGateway();
             if (input.workspaceQuotaBytes !== undefined && !sync.reserveUploadIntent) throw unavailable();
             if (input.expectedStorageId !== undefined) throw createError({ statusCode: 409 });
-            const limit = await verifyPrivateBucket();
+            const limit = await verifyUploadBucket(details.sizeBytes);
             const expiresAt = expires(input.expiresInMs);
             // Signed PUTs cannot enforce a per-intent byte ceiling. Keep hard
             // quotas, uncapped buckets and unpaired sync on the gateway path.
@@ -182,11 +182,15 @@ export function createStorage(): StorageGatewayAdapter {
                 }
             } else if (!/^[a-f0-9-]{36}$/.test(intentId)) throw forbidden();
             const admit = async () => {
+                // Staging verification can outlast the preflight policy.
+                // Check again before consuming the reservation.
+                if (stage) await verifyUploadBucket(sizeBytes);
                 await recheck();
                 if (stage && Date.now() >= stage.expiresAt) throw forbidden();
                 await consume(event, file, mimeType, sizeBytes, paired ? intentId : undefined);
             };
-            await verifyPrivateBucket();
+            if (stage) await verifyUploadBucket(sizeBytes);
+            else await verifyPrivateBucket();
             await withTransferSlot(async () => {
                 if (stage) {
                     await promote(file, stage.name, sizeBytes, admit);
